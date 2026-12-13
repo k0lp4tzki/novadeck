@@ -155,7 +155,10 @@ export const compatibility: Compatibility = {
   // 53: authoritative pool snapshots and configured singleton surrender agreement.
   // 54: direct link admission and confirmation of phone sign-outs from either endpoint.
   // 55: indirect availability, explicit sharing refusals and shared Forget results.
-  revision: 55,
+  // 56: agents' approvals wait in the Inbox first (`stage` `ask`), and the dialog asks only once
+  // the agent calls again for the same thing (`confirm`); each carries the agent's `why` and its
+  // `at`. A UI before it shows every approval as the dialog, and a runner before it sends none.
+  revision: 56,
   oldestClient: 11,
   oldestRunner: 12,
 }

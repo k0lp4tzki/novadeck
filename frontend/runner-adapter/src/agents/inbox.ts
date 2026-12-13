@@ -11,7 +11,14 @@ import {
   type InboxState,
   type InboxTurn,
 } from "@novadeck/core/inbox"
-import { dialogMs, inboxEntries, type Asked, type WrittenEntry } from "@novadeck/core/inbox/entries"
+import {
+  approvalEntryId,
+  approvalLine,
+  dialogMs,
+  inboxEntries,
+  type Asked,
+  type WrittenEntry,
+} from "@novadeck/core/inbox/entries"
 import {
   answerLine,
   createInboxHistory,
@@ -21,6 +28,7 @@ import {
 } from "@novadeck/core/inbox/history"
 import { answerEntry, createInboxTracker, keepInbox, keyOf } from "@novadeck/core/inbox/tracker"
 import type { MessagesState } from "@novadeck/core/messages"
+import type { Approval } from "@novadeck/core/port"
 import { createStore, type Store } from "@novadeck/core/store"
 import type { TerminalKey, TerminalMetadata, Workspace } from "@novadeck/core/types"
 import {
@@ -87,6 +95,13 @@ export type InboxStreams = {
   // Absent where it has none, and no permit shows.
   readonly takeBack?: (terminalId: string, permit: string) => Promise<{ readonly ended: boolean }>
   readonly gate?: Store<boolean>
+  // Agents' requests waiting for the person's approval, and how one is answered. Absent where
+  // the runner asks none.
+  readonly approvals?: {
+    readonly pending: Store<readonly Approval[]>
+    // `failed` hears of an answer the runner refused, which waits on the person again.
+    readonly answer: (requestId: string, approved: boolean, failed?: () => void) => void
+  }
   readonly answer: (key: TerminalKey, request: string, answer: ChatAnswer) => Promise<void>
   readonly send: (
     key: TerminalKey,
@@ -109,6 +124,9 @@ export type RunnerInbox = Inbox & {
   // Says the person took a permit back from the chat, for the entry it resolves; `failed` when
   // the call did not end it, which forgets that again.
   readonly takenBack: (terminalId: string, permit: string, failed?: true) => void
+  // Says the person answered an approval in its dialog, for the entry it resolves; `failed` when
+  // the runner refused the answer, which forgets that again.
+  readonly approved: (requestId: string, approved: boolean, failed?: true) => void
   // Ends every stream it opened; the backend is stopping.
   readonly end: () => void
   // Opens them again, for the binding there is; the backend started again after `end`.
@@ -437,6 +455,7 @@ export const createRunnerInbox = (
       entries: entries.filter((entry) => heldFor(entry, at) === 0),
       requests,
       permits,
+      approvals: streams.approvals?.pending.getSnapshot() ?? [],
       now: at,
       longHoldMs,
     })
@@ -605,6 +624,10 @@ export const createRunnerInbox = (
       forget: hide,
       send: (at, text, options) => streams.send(at, text, options),
       interrupt: (at) => streams.interrupt(at),
+      approve: (requestId, approved) => {
+        endings.note(id, "answered", approvalLine(approved))
+        streams.approvals?.answer(requestId, approved, () => endings.forget(id))
+      },
       takeBack: async (at, permit) => {
         if (!takeBack) throw new Error("This runner can't take a permit back.")
         try {
@@ -651,6 +674,11 @@ export const createRunnerInbox = (
       if (failed) endings.forget(id)
       else endings.note(id, "takenBack")
     },
+    approved: (requestId, approved, failed) => {
+      const id = approvalEntryId(requestId)
+      if (failed) endings.forget(id)
+      else endings.note(id, "answered", approvalLine(approved))
+    },
     readFinishes: (finishes: readonly InboxFinish[]) => {
       if (!listed) return
       const wanted = new Set(finishes.map(({ context, terminalId }) => `${context}/${terminalId}`))
@@ -681,6 +709,7 @@ export const createRunnerInbox = (
         next.workspace.subscribe(recompute),
         messages.subscribe(recompute),
         ...(streams.gate ? [streams.gate.subscribe(recompute)] : []),
+        ...(streams.approvals ? [streams.approvals.pending.subscribe(recompute)] : []),
       ]
       watchEntries(next)
       if (status) {
