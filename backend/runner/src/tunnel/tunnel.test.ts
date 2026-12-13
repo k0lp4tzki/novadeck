@@ -6,9 +6,12 @@ import { join } from "node:path"
 import { afterEach, beforeEach, vi } from "vitest"
 
 import type { DeviceEnd } from "../devices/devices.js"
+import type { KeyBinding } from "../devices/records.js"
 import type { SignIns } from "../devices/sign-in.js"
 import { describe, expect, it } from "../test.js"
+import { WorkspaceStore } from "../workspaces/store.js"
 import { buildFiles, readBuild, writeBuild } from "./build.js"
+import { newKeys } from "./keys.js"
 import type { Link, LinkHost, LinkHostOptions } from "./link.js"
 import type { TunnelRecord, TunnelRecords } from "./records.js"
 import { keyVerdict, Tunnel, type TunnelOptions, type TunnelSocket } from "./tunnel.js"
@@ -96,6 +99,7 @@ const scripted = (
   build: {
     readonly library?: boolean
     readonly defaultRelay?: string
+    readonly records?: TunnelRecords
     /** A library that asks for the signed build (`page.signed`, from 0.2.0). */
     readonly signed?: boolean
   } = {},
@@ -103,6 +107,8 @@ const scripted = (
   let record: TunnelRecord | undefined
   const records = {
     get: () => record,
+    started: () => {},
+    admitted: () => "A".repeat(22),
     keys: (keys: { slotKey: Uint8Array; hostKey: Uint8Array }, at: number) => {
       record = {
         relay: null,
@@ -212,7 +218,7 @@ const scripted = (
         throw new Error("no host")
       }
       hosts.push(options)
-      return host
+      return { ...host }
     },
   }
   // The devices: what a sign-in answers, the devices signed out, and the revocation listener.
@@ -221,6 +227,7 @@ const scripted = (
     signedOut: [] as string[],
     // The unspent links the last sign-in was checked against.
     codes: undefined as SignIns | undefined,
+    binding: undefined as KeyBinding | undefined,
     // Each revokeKeys: the origin it kept, or null for every key.
     revoked: [] as (string | null)[],
     ended: undefined as ((device: string, why: DeviceEnd) => void) | undefined,
@@ -237,8 +244,9 @@ const scripted = (
     ),
     // The devices noted seen, once their proof checked out.
     seenKey: (device: string) => void people.seen.push(device),
-    signInKey: (_request: unknown, _origin: string, codes: SignIns) => (
+    signInKey: (_request: unknown, _origin: string, codes: SignIns, binding: KeyBinding) => (
       (people.codes = codes),
+      (people.binding = binding),
       people.signIn
     ),
     signOutKey: (device: string) => (people.signedOut.push(device), true),
@@ -252,7 +260,8 @@ const scripted = (
   // Whether the tunnel may run now (the Machines switch).
   const machines = { on: true }
   const tunnel = new Tunnel({
-    records,
+    runnerId: "5fb9425c-19a7-42d2-b8b5-4588d3a893a8",
+    records: build.records ?? records,
     devices,
     sessions: () => undefined,
     link: async () => (build.library === false ? undefined : link),
@@ -305,6 +314,55 @@ describe("the tunnel against its relay", () => {
   afterEach(() => {
     vi.useRealTimers()
   })
+
+  for (const layout of ["wildcard", "single"] as const) {
+    for (const length of [256, 257]) {
+      it(`checks the resolved ${layout} origin of length ${length} before admission`, async ({
+        resources,
+      }) => {
+        const store = new WorkspaceStore()
+        resources.defer(() => store.close())
+        const previous = "https://previous.example"
+        store.tunnel.keys(newKeys(), 1)
+        const epoch = store.tunnel.admitted(previous)
+        const prefix =
+          "https://" + "a".repeat(60) + "." + "b".repeat(60) + "." + "c".repeat(60) + "."
+        const base =
+          prefix +
+          "d".repeat(length - prefix.length - 8 - (layout === "wildcard" ? 27 : 0)) +
+          ".example"
+        const { tunnel, controls, people, relay } = scripted(undefined, {
+          records: store.tunnel,
+          defaultRelay: base,
+        })
+        resources.defer(() => tunnel.close())
+        relay.layout = layout
+        store.tunnel.set({
+          enabled: true,
+          relay: layout === "single" ? base : null,
+          rebind: { from: "b".repeat(26) },
+        })
+        tunnel.start()
+        await settle()
+        const saved = () => store["database"].prepare("SELECT origin, epoch FROM tunnel").get()
+        expect(tunnel.status().origin).toHaveLength(length)
+        if (length === 256) {
+          expect(controls()).toHaveLength(1)
+          controls()[0]!.admit()
+          expect(saved()?.origin).toBe(tunnel.status().origin)
+          expect(tunnel.status().connected).toBe(true)
+        } else {
+          expect(tunnel.status().reason).toBe("bad-address")
+          tunnel.set({ secret: "a".repeat(32) })
+          await settle()
+          expect(controls()).toHaveLength(0)
+          expect(saved()).toEqual({ origin: previous, epoch })
+          expect(store.tunnel.get()?.rebind).toEqual({ from: "b".repeat(26) })
+          expect(people.revoked).toEqual([])
+        }
+      })
+    }
+  }
 
   it("is admitted, says so, and dials on `open` or answers busy", async () => {
     const { tunnel, controls, opened, hosts } = scripted()
@@ -1095,6 +1153,11 @@ describe("the tunnel against its relay", () => {
     }
     people.signIn = { device: { id: "k".repeat(22) } }
     expect(await bootstrap.signIn(request)).toEqual({ ok: true })
+    expect(people.binding).toEqual({
+      slot: hosts[0]!.slot,
+      epoch: "A".repeat(22),
+      pairedBy: "5fb9425c-19a7-42d2-b8b5-4588d3a893a8",
+    })
     people.signIn = { refused: "known-key" }
     expect(await bootstrap.signIn(request)).toEqual({ refused: "known-key" })
     people.signIn = { refused: "full" }
@@ -1146,6 +1209,14 @@ describe("the tunnel against its relay", () => {
     controls()[1]!.admit()
     await hosts.at(-1)!.bootstrap.signIn(request)
     expect(people.codes!.find(code)).toBeUndefined()
+    // A delayed callback from the previous host can't spend a fresh code on its old binding.
+    const fresh = (await tunnel.invite()).url.split(".").at(-1)!
+    people.signIn = { device: request.deviceId }
+    expect(await hosts[0]!.bootstrap.signIn({ ...request, code: fresh })).toEqual({
+      refused: "code",
+    })
+    expect(await hosts.at(-1)!.bootstrap.signIn({ ...request, code: fresh })).toEqual({ ok: true })
+    expect(people.binding?.slot).toBe(after.slot)
     tunnel.close()
   })
 
