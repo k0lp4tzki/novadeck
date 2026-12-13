@@ -65,7 +65,7 @@ type JoinFixture = {
   born: number
   older?: number
   olderRevision?: 52 | 53
-  revision?: 53 | 54
+  revision?: 53 | 54 | 55
   insecure?: boolean
   pair?: boolean
   previousPeers?: 1 | 2
@@ -257,6 +257,8 @@ const network = (resources: Resources, ring = false, joiner?: JoinFixture) => {
       suspend: () => {},
       confirmed: () => false,
       hosting: () => "pending",
+      sharing: () => "ready",
+      checkSharing: async () => {},
       status: () => ({ phones: 0, mode: "open" }),
     } as unknown as Tunnel
     let pool: Pool
@@ -1421,7 +1423,77 @@ describe("membership recovery through real pool participants", () => {
   })
 })
 
-describe("automatic admission over a verified revision 54 machine link", () => {
+describe("automatic admission over a verified machine link", () => {
+  it("wakes the same redeemer promptly when the issuer turns Machines on after repeated refusals", async ({
+    resources,
+  }) => {
+    const { node, calls, base } = network(resources, false, { born: 2, revision: 55 })
+    const issuer = node(1).pool["options"]
+    const enabled = vi.spyOn(issuer, "enabled").mockReturnValue(false)
+    resources.defer(() => enabled.mockRestore())
+    const session = issuer.links.poolSession(id(4))
+    const intents = () => calls.filter(({ input }) => input.kind === "linkIntent")
+    const retries = () => calls.filter(({ input }) => input.kind === "linkRetry")
+    // Refusals at 0, 15, 45 and 105 seconds. The next retry is at 225.
+    await tick(110_000)
+    expect(intents()).toHaveLength(4)
+    expect(retries()).toEqual([])
+    expect(node(4).pool["status"](id(1))).toMatchObject({ pool: "pending", machinesOff: true })
+    expect(node(1).journal.current()).toEqual(base)
+
+    enabled.mockReturnValue(true)
+    node(1).changed()
+    await tick(1_000)
+    const intent = intents()[0]!.input
+    if (intent.kind !== "linkIntent") throw new Error("Missing link intent")
+    expect(retries()).toMatchObject([{ from: 1, to: 4, input: { edge: intent.edge } }])
+    expect(intents()).toHaveLength(5)
+    expect(issuer.links.poolSession(id(4))).toBe(session)
+    const current = node(1).journal.current()!
+    expect(current.roster.members.map((member) => member.runnerId)).toEqual([id(1), id(4)])
+    expect(node(4).journal.current()).toEqual(current)
+  })
+
+  for (const change of ["connection", "credential"]) {
+    it(`does not carry a Machines-off retry over a changed ${change}`, async ({ resources }) => {
+      const { node, calls, pair } = network(resources, false, { born: 2, revision: 55 })
+      const enabled = vi.spyOn(node(1).pool["options"], "enabled").mockReturnValue(false)
+      resources.defer(() => enabled.mockRestore())
+      await tick(1_000)
+      expect(node(4).pool["status"](id(1)).machinesOff).toBe(true)
+      if (change === "connection") node(1).reconnect()
+      else pair(1, 4)
+      enabled.mockReturnValue(true)
+      node(1).changed()
+      await tick(1_000)
+      expect(calls.some(({ input }) => input.kind === "linkRetry")).toBe(false)
+    })
+  }
+
+  it("keeps a revision 54 redeemer on 15-second pending retries while Machines is off", async ({
+    resources,
+  }) => {
+    const { node, faults } = network(resources, false, { born: 2, revision: 54 })
+    const enabled = vi.spyOn(node(1).pool["options"], "enabled").mockReturnValue(false)
+    resources.defer(() => enabled.mockRestore())
+    const answers: string[] = []
+    faults.after = ({ input }, reply) => {
+      if (input.kind === "linkIntent") answers.push(reply.result)
+    }
+    await tick(1_000)
+    expect(answers).toEqual(["pending"])
+    await tick(30_000)
+    expect(answers).toEqual(["pending", "pending", "pending"])
+    enabled.mockReturnValue(true)
+    node(1).changed()
+    await tick(13_000)
+    expect(answers).toHaveLength(3)
+    await tick(2_000)
+    expect(answers.at(-1)).toBe("ready")
+    expect(node(1).journal.current()!.roster.members).toHaveLength(2)
+    expect(node(4).journal.current()).toEqual(node(1).journal.current())
+  })
+
   for (const fixture of [
     { issuer: 1 as const },
     { issuer: 4 as const },
@@ -1951,6 +2023,29 @@ describe("automatic admission over a verified revision 54 machine link", () => {
     expect(node(4).journal.current()).toEqual(node(1).journal.current())
   })
 
+  it("marks the same indirect machine away as Forget when its first hop goes offline", async ({
+    resources,
+  }) => {
+    const { node, close } = network(resources, false, {
+      multi: true,
+      born: 2,
+      revision: 54,
+      pair: false,
+    })
+    const pool = node(1).pool
+    const frontend = owner(55)
+    const home = () => pool.views.read(frontend).members.find((m) => m.runner.id === id(3))
+    expect(home()).toMatchObject({ through: id(2) })
+    expect(home()).not.toHaveProperty("away")
+    close(2)
+    node(1).changed()
+    await tick(1)
+    expect(home()).toMatchObject({ through: id(2), away: true })
+    expect(pool.views.read(owner(54)).members.every((m) => !("away" in m))).toBe(true)
+    const plan = pool.removals.forgetPlan(pool.session(frontend), [])
+    expect(plan.away.map((r) => r.id)).toEqual([id(2), id(3)])
+  })
+
   it("reports unreadable automatic-sharing metadata locally and to the secure redeemer", async ({
     resources,
   }) => {
@@ -1969,6 +2064,7 @@ describe("automatic admission over a verified revision 54 machine link", () => {
       expect(node(from).pool["status"](id(to))).toEqual({
         pool: "conflict",
         poolProblem: "sharing-settings",
+        blocking: from === 1 ? node(1).pool["options"].self : { id: id(1), name: "machine 1" },
       })
     expect(answers.some((answer) => answer.result === "sharing-settings")).toBe(true)
     expect(node(1).journal.current()).toEqual(base)
@@ -2169,6 +2265,78 @@ describe("automatic admission after membership exclusions", () => {
 })
 
 describe("automatic phone-move confirmation authority", () => {
+  it("retries a remote r1 refusal after relay readiness changes and clears its warning", async ({
+    resources,
+  }) => {
+    const { node, calls } = network(resources, false, { born: 2, revision: 54 })
+    const pool = node(1).pool
+    const relay = vi.spyOn(pool["options"].tunnel, "sharing").mockReturnValue("update-relay")
+    resources.defer(() => relay.mockRestore())
+    const before = node(4).journal.current()
+    await tick(1_000)
+    expect(pool["status"](id(4)).pool).toBe("update-relay")
+    expect(node(4).pool["status"](id(1)).pool).toBe("update-relay")
+    expect(node(4).journal.current()).toEqual(before)
+    expect(calls.filter(({ input }) => input.kind === "linkIntent")).toHaveLength(1)
+    relay.mockReturnValue("ready")
+    pool.hostingChanged()
+    await tick(16_000)
+    expect(node(1).journal.current()?.roster.members).toHaveLength(2)
+    expect(node(4).journal.current()).toEqual(node(1).journal.current())
+    expect(node(4).pool["status"](id(1)).pool).not.toBe("update-relay")
+  })
+
+  it("rechecks the admitted session after waiting for relay discovery", async ({ resources }) => {
+    const { node, pair } = network(resources, false, { born: 2, revision: 54, pair: false })
+    const pool = node(1).pool
+    let release: (() => void) | undefined
+    const waiting = new Promise<void>((resolve) => (release = resolve))
+    const read = vi.spyOn(pool["options"].tunnel, "checkSharing").mockReturnValue(waiting)
+    const receive = vi.spyOn(pool.admissions, "receive")
+    const live = vi.spyOn(pool["options"].links, "recoverySessionOn")
+    resources.defer(() => {
+      read.mockRestore()
+      receive.mockRestore()
+      live.mockRestore()
+    })
+    const edge = pair(1, 4)
+    const answer = pool.receive(sender(4), {
+      kind: "linkIntent",
+      edge,
+      issuer: id(1),
+      redeemer: id(4),
+      configured: true,
+      members: 1,
+    })
+    live.mockReturnValue(false)
+    release!()
+    await expect(answer).resolves.toEqual({ result: "insecure-link" })
+    expect(receive).not.toHaveBeenCalled()
+    expect(node(4).journal.current()?.roster.members).toHaveLength(1)
+  })
+
+  it("refuses a fresh join prepare when the relay has fallen back to r1", async ({ resources }) => {
+    const { node, faults } = network(resources, false, { born: 2, revision: 54 })
+    const pool = node(4).pool
+    const relay = vi.spyOn(pool["options"].tunnel, "sharing")
+    resources.defer(() => relay.mockRestore())
+    const before = node(4).journal.current()
+    let reply: LinkTunnelAnswer | undefined
+    faults.lose = ({ to, input }) => {
+      if (to === 4 && input.kind === "prepare") relay.mockReturnValue("update-relay")
+      return false
+    }
+    faults.after = ({ to, input }, answer) => {
+      if (to === 4 && input.kind === "prepare") reply = answer
+    }
+    await tick(1_000)
+    expect(reply).toEqual({ result: "update-relay" })
+    expect(node(4).journal.current()).toEqual(before)
+    expect(node(4).store.queries.all`SELECT tx FROM tunnel_work WHERE phase='committed'`).toEqual(
+      [],
+    )
+  })
+
   for (const endpoint of [1, 4]) {
     it(`binds the correct digest to the reviewed owner session at endpoint ${endpoint}`, async ({
       resources,
@@ -2216,6 +2384,8 @@ describe("automatic phone-move confirmation authority", () => {
         current.pool.endSession(frontend, "closed")
       })
       expect(current.devices.approvalEligible(direct)).toBe(true)
+      expect(current.pool.views.read(direct)).not.toHaveProperty("confirmations")
+      expect(current.pool.views.read(frontend).confirmations).toHaveLength(1)
       const device = current.pool.session(direct)
       const plan = current.pool
         .joining()

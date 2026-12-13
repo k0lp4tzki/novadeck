@@ -834,8 +834,12 @@ tell each other their agents and projects, and carry their agents' messages (ste
   retain their messaging and device calls. `link.tunnel` answers `insecure-link`
   without both pairing and current connection evidence. Revisions 50 and 51
   read the request and answer `outdated`. From 52 both greetings must also
-  pass on this connection before a pool exchange. New adoption defaults to
-  off. Existing pools still exchange decisions, revocations and confirmed state.
+  pass on this connection before a pool exchange. New adoption follows the
+  Experimental Machines switch. A runner started with `tunnel.adoption: false`
+  accepts no new members. A configured tunnel needs relay protocol r2 to
+  admit a machine. An r1-only relay leaves its existing phones and slot
+  intact. The linked machine reports `update-relay`. Existing pools still
+  exchange decisions, revocations and confirmed state.
 - **Admission (revision 52).** Pairing links the machines for messaging.
   For phone access, the joining owner requests `machines.joinPlan({ id })`
   and confirms `machines.joinPool({ tx })` after seeing the destination slot,
@@ -852,8 +856,8 @@ tell each other their agents and projects, and carry their agents' messages (ste
   singletons the redeemer joins the issuer. Two groups cannot merge.
   A revision 53 endpoint keeps explicit admission. Other members receive
   the existing admission and vote messages.
-  If a join would sign phones out, `machines.watchPool()` lists a
-  `confirmations` entry for that peer on each endpoint. Fetch
+  If a join would sign phones out, the owner's `machines.watchPool()` lists
+  a `confirmations` entry for that peer on each endpoint. Fetch
   `machines.linkPlan({ id })` for the resulting roster and affected phone
   count. Only an owner can confirm the displayed `{ tx, digest }` with
   `machines.confirmLink`, using the same session that fetched the plan.
@@ -869,9 +873,15 @@ tell each other their agents and projects, and carry their agents' messages (ste
   admission queue (`admission-full`). Only the relay reports `slot-full`.
   A runner that cannot read its exclusions reports `sharing-settings`
   and keeps automatic sharing off. A fresh credential cannot repair that.
+  From revision 55, `blocking` names the runner that failed to read its
+  settings. Only an explicit `machines-off` response sets `machinesOff: true`
+  beside `pool: "pending"`. A missing reply stays pending. Revision 54 peers
+  receive `pending` when Machines is off and keep retrying every 15 seconds.
   When the issuer's roster changes it sends `linkRetry` on a held link.
+  Turning Machines back on also sends `linkRetry` to each redeemer that
+  received `machines-off` on the same live session and credential.
   The redeemer checks the live credential and repeats its own negotiation.
-  It also retries after 90 seconds (15 for a full queue), doubling the
+  It also retries after 90 seconds (15 for a full queue or Machines off), doubling the
   interval up to 15 minutes. Exclusions and unreadable settings stay put.
 - **Who may call what.** `link.*` are marked `scope: "link"` in the contract, which
   `contract.json` keeps and the compatibility check reads with runners at both ends. The
@@ -892,6 +902,8 @@ tell each other their agents and projects, and carry their agents' messages (ste
   this runner and indirect members, with readiness and pending admissions.
   The watch starts with a fresh snapshot and replaces it on each change.
   At revision 54, an indirect member names its first hop by runner id in `through`.
+  From revision 55, an indirect member outside the component that Forget can
+  reach also has `away: true`. Check the first hop's link state separately from phone access.
   Only the owner sees outgoing requests. A directly signed-in device may
   read the view. A ticket or a credential minted through another runner
   cannot. Reading grants no consent. Use the same session to fetch the
@@ -1268,7 +1280,8 @@ to a runner at 46 whose `tunnel.get` answers.
   determines the caller revision. A failed handshake keeps the previous one.
 - `tunnel.forget` is "Forget every phone". It makes new host keys, and so a new slot. Every
   phone of the old slot is signed out and its connections end, and unspent links stop working.
-  It answers `{ phones }`, how many were signed out.
+  It answers `{ phones }`, how many were signed out. From revision 55 the
+  reply adds `shared: true` when the operation covered multiple machines.
   From 52 this call requires the full pool. To exclude a missing or stolen
   machine, the owner previews `tunnel.forgetPlan({ exclude })` and confirms
   `tunnel.forgetPool({ tx })` on that session. An owner-mode relay can require

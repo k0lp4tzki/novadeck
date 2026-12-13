@@ -42,10 +42,46 @@ export type MachinePoolState =
   | "slot-full"
   | "link-again"
   | "sharing-settings"
+  | "machines-off"
   | "member-limit"
   | "admission-full"
   | "conflict"
+// The Machines page combines these committed members with the direct link
+// list. A confirmation summary can open a review but cannot authorize it.
+export type MachinePoolView = {
+  readonly self: PoolRunnerRef
+  // Optional hardware information, keyed by runner id. Names and link roles do not imply a kind.
+  readonly kinds?: Readonly<Record<string, "server" | "laptop" | "desktop">>
+  readonly members: readonly {
+    readonly runner: PoolRunnerRef
+    readonly direct: boolean
+    readonly through?: string
+    readonly away?: true
+    readonly pool: MachinePoolState
+    readonly blocking?: PoolRunnerRef
+  }[]
+  readonly confirmations: readonly {
+    readonly peer: string
+    readonly joining: string
+    readonly tx: string
+    readonly phones: number
+  }[]
+}
+
+export type PoolLinkPlan = {
+  readonly request: {
+    readonly tx: string
+    readonly digest: string
+    readonly issuer: string
+    readonly joining: PoolRunnerRef
+    readonly roster: readonly PoolRunnerRef[]
+  }
+  readonly phones: number
+}
+
 export type PoolRemovePlan = {
+  readonly keep?: readonly PoolRunnerRef[]
+  readonly phones?: number
   readonly tx: string
   readonly cut: readonly PoolRunnerRef[]
   readonly away: readonly PoolRunnerRef[]
@@ -87,7 +123,16 @@ export type MachineInvite = {
   readonly expiresAt: number
 }
 
+// Preferences keeps inactive tabs mounted for search. Only the visible Machines
+// page and active reviews need the runner's stream. Local stores need no follow.
+type MachinePool = Store<MachinePoolView | null> & {
+  readonly follow?: () => () => void
+}
+
 export type MachineLinks = {
+  readonly pool?: MachinePool
+  readonly linkPlan?: (id: string) => Promise<PoolLinkPlan>
+  readonly confirmLink?: (tx: string, digest: string) => Promise<void>
   // The linked runners, oldest link first, as they change.
   readonly list: Store<readonly MachineLink[]>
   // An invite for another runner; rejects with what to tell the person, as where this runner
@@ -204,6 +249,7 @@ export type TunnelChange = {
 }
 
 export type MachineTunnel = {
+  readonly pool?: MachinePool
   // How it stands: null until first read, `none` where there's no tunnel to show (a runner
   // without one answers CONFLICT, a connection not its owner's FORBIDDEN), live while followed.
   readonly view: Store<TunnelView | "none" | null>
@@ -215,7 +261,7 @@ export type MachineTunnel = {
   // A pairing link for a phone: one use, until `expiresAt` (ten minutes).
   readonly invite: () => Promise<{ readonly url: string; readonly expiresAt: number }>
   // "Forget every phone": answers how many were signed out.
-  readonly forget: () => Promise<{ readonly phones: number }>
+  readonly forget: () => Promise<{ readonly phones: number; readonly shared?: true }>
   readonly forgetPlan?: (exclude: readonly string[]) => Promise<PoolForgetPlan>
   readonly forgetPool?: (tx: string) => Promise<{ readonly phones: number }>
 }
