@@ -150,6 +150,7 @@ export class PoolRoutes {
       }
       if (added.some((peer) => !this.options.live(peer)))
         throw new Error("A pool route changed before retention committed.")
+      if (added.length) this.journal.delivered(work.tx)
     })
   }
 
@@ -157,19 +158,22 @@ export class PoolRoutes {
    * direct edge was outside the spanning tree or its peer was omitted by Forget.
    * Only the parent sends the final drop, once its release has been acknowledged. */
   cut(work: PoolWork, peer: PoolRoutePeer, notice: boolean): void {
-    const held = this.journal.work(work.tx)
-    if (held?.phase !== "committed" || held.digest !== work.digest)
-      throw new Error("Missing pool decision.")
-    const payload = {
-      credential: { edge: peer.edge },
-      released: false,
-      cleaned: false,
-      cut: true,
-      notice,
-    }
-    void this.queries.run`INSERT INTO tunnel_routes(tx,edge,peer,slot,member,payload)
+    this.journal.atomic(() => {
+      const held = this.journal.work(work.tx)
+      if (held?.phase !== "committed" || held.digest !== work.digest)
+        throw new Error("Missing pool decision.")
+      const payload = {
+        credential: { edge: peer.edge },
+        released: false,
+        cleaned: false,
+        cut: true,
+        notice,
+      }
+      void this.queries.run`INSERT INTO tunnel_routes(tx,edge,peer,slot,member,payload)
       VALUES(${work.tx},${peer.edge},${peer.runnerId},${peer.slot},${peer.member},${JSON.stringify(payload)})
       ON CONFLICT(tx,edge,slot,member) DO UPDATE SET payload=excluded.payload`
+      this.journal.delivered(work.tx)
+    })
   }
 
   cutOn(peer: string, edge: string) {
@@ -412,13 +416,14 @@ export class PoolRoutes {
       return
     this.journal.atomic(() => {
       if (!this.ready(work)) return
-      for (const route of this.rows(work.tx)) {
-        if (route.payload.released) continue
+      const remaining = this.rows(work.tx).filter((route) => !route.payload.released)
+      for (const route of remaining) {
         const payload: Payload = { ...route.payload, released: true }
         void this.queries.run`
           UPDATE tunnel_routes SET payload = ${JSON.stringify(payload)} WHERE tx = ${work.tx}
             AND edge = ${route.peer.edge} AND slot = ${route.peer.slot} AND member = ${route.peer.member}`
       }
+      if (remaining.length) this.journal.delivered(work.tx)
     })
   }
 

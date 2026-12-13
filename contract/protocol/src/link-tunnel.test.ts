@@ -163,11 +163,16 @@ describe("revision 50 pool readers", () => {
   it("limits the revision 52 abort route to a public input roster and proposal", () => {
     const route = { proposal, roster }
     expect(linkTunnelInput.safeParse({ kind: "abort", ...change, route }).success).toBe(true)
+    expect(
+      linkTunnelInput.safeParse({ kind: "abort", ...change, route: { ...route, surrender: true } })
+        .success,
+    ).toBe(true)
     for (const kind of ["commit", "status"])
       expect(linkTunnelInput.safeParse({ kind, ...change, route }).success).toBe(false)
     for (const invalid of [
       { roster },
       { proposal },
+      { ...route, surrender: false },
       { ...route, secret: "unexpected" },
       { ...route, roster: { ...roster, seed: hash } },
     ])
@@ -175,9 +180,11 @@ describe("revision 50 pool readers", () => {
         false,
       )
   })
-  it("keeps every revision 50 kind strict and leaves surrender for revision 53", () => {
+  it("keeps every reader kind strict while announcing surrender at revision 53", () => {
     expect(contract.link.tunnel["~orpc"].meta).toMatchObject({ since: 50, scope: "link" })
-    expect(Object.values(linkTunnelInput.meta()?.[sinceMark] as Record<string, number>)).toEqual(
+    const revisions = linkTunnelInput.meta()?.[sinceMark] as Record<string, number>
+    expect(revisions.surrender).toBe(53)
+    expect(Object.values(revisions).filter((revision) => revision !== 53)).toEqual(
       Array(12).fill(52),
     )
     for (const call of calls) {
@@ -187,7 +194,7 @@ describe("revision 50 pool readers", () => {
     for (const kind of ["enrolled", "retire", "handoff", "receipt", "release"])
       expect(linkTunnelInput.safeParse({ kind, tx }).success).toBe(false)
     expect(linkTunnelInput.safeParse({ kind: "offer", tx, roster, surrender: true }).success).toBe(
-      false,
+      true,
     )
   })
 

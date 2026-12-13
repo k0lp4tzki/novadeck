@@ -3,6 +3,7 @@ import {
   poolId,
   poolProposal,
   poolRunnerId,
+  poolRecoverySince,
   type LinkTunnelPayload,
   type PoolProposal,
 } from "@novadeck/protocol"
@@ -11,6 +12,7 @@ import { z } from "zod"
 import type { Queries } from "../workspaces/queries.js"
 import { checkSnapshot, snapshotOf, type PoolRoute, type PoolSnapshot } from "./graph.js"
 import {
+  completePool,
   discardPool,
   finishedPool,
   prunePool,
@@ -40,6 +42,7 @@ export type PoolRejection = {
   readonly tx: string
   readonly coordinator: string
   readonly digest: string
+  readonly revision: number
 }
 
 const workShape = z.strictObject({
@@ -125,6 +128,14 @@ export class PoolJournal {
 
   constructor(private readonly queries: Queries) {}
 
+  private readonly listeners = new Set<() => void>()
+
+  /** Observe the outer commit, including route receipts written inside atomic(). */
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
   /** A synchronous write unit. Nested failures roll back only their own savepoint and effects. */
   atomic<T>(work: () => T): T {
     const effects: (() => void)[] = []
@@ -167,6 +178,7 @@ export class PoolJournal {
           errors.push(error)
         }
       }
+      for (const listener of this.listeners) listener()
       if (errors.length > 0) throw new AggregateError(errors, "Pool effects failed after commit.")
     }
     return answer
@@ -333,23 +345,39 @@ export class PoolJournal {
       JSON.parse(row.decision).phase !== "aborted"
     )
       return conflict()
-    return { tx: row.tx, coordinator: row.coordinator, digest: row.digest }
+    return {
+      tx: row.tx,
+      coordinator: row.coordinator,
+      digest: row.digest,
+      revision: row.required_revision,
+    }
   }
 
-  reject(tx: string, coordinator: string, digest: string): void {
+  reject(
+    tx: string,
+    coordinator: string,
+    digest: string,
+    requiredRevision: number = poolRecoverySince,
+  ): void {
     poolId.parse(tx)
     poolRunnerId.parse(coordinator)
     poolHash.parse(digest)
+    const revision = workShape.shape.revision.parse(requiredRevision)
     this.atomic(() => {
       const previous = this.rejected(tx)
       if (previous !== undefined) {
-        if (previous.coordinator !== coordinator || previous.digest !== digest) conflict()
+        if (
+          previous.coordinator !== coordinator ||
+          previous.digest !== digest ||
+          previous.revision !== revision
+        )
+          conflict()
         return
       }
       if (this.queries.get`SELECT 1 FROM tunnel_work WHERE tx = ${tx}` !== undefined) conflict()
       void this.queries.run`
         INSERT INTO tunnel_work (tx, coordinator, digest, required_revision, phase, graph, decision, pending)
-        VALUES (${tx}, ${coordinator}, ${digest}, 52, 'aborted', '{"rejected":true}', '{"phase":"aborted"}', '{"runners":[]}')`
+        VALUES (${tx}, ${coordinator}, ${digest}, ${revision}, 'aborted', '{"rejected":true}', '{"phase":"aborted"}', '{"runners":[]}')`
       trimReplay(this.queries, "rejected")
     })
   }
@@ -430,8 +458,17 @@ export class PoolJournal {
           conflict()
       }
       this.write(checked)
-      if (terminal(checked)) void this.queries.run`DELETE FROM tunnel_lock WHERE tx = ${checked.tx}`
+      if (terminal(checked)) {
+        void this.queries.run`DELETE FROM tunnel_lock WHERE tx = ${checked.tx}`
+        this.delivered(checked.tx)
+      }
     })
+  }
+
+  /** Completion follows the last pending reply, route release and final handoff receipt.
+   * Recovery still visits work in insertion order, independently of when delivery finishes. */
+  delivered(tx: string): void {
+    this.atomic(() => completePool(this.queries, tx))
   }
 
   private write(work: PoolWork): void {
@@ -447,6 +484,6 @@ export class PoolJournal {
       INSERT INTO tunnel_work (tx, coordinator, digest, required_revision, phase, graph, decision, pending)
       VALUES (${work.tx}, ${work.coordinator}, ${work.digest}, ${work.revision}, ${work.phase}, ${graph}, ${decision}, ${pending})
       ON CONFLICT (tx) DO UPDATE SET phase = excluded.phase, graph = excluded.graph,
-        decision = excluded.decision, pending = excluded.pending`
+        decision = coalesce(tunnel_work.decision, excluded.decision), pending = excluded.pending`
   }
 }

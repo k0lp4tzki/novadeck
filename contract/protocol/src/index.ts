@@ -301,6 +301,7 @@ export {
   poolHostKey,
   poolOrigin,
   poolRecoverySince,
+  poolSurrenderSince,
   poolHead,
   poolMember,
   poolRoster,
@@ -330,6 +331,7 @@ export {
   type LinkTunnelReceipt,
   type LinkTunnelRelease,
   type LinkTunnelJoinRequest,
+  type LinkTunnelSurrender,
   type LinkTunnelJoinConsent,
   type LinkTunnelAdmissionDecision,
 } from "./link-tunnel.js"
@@ -544,3 +546,5 @@ export {
   type SliceChange,
   type SliceRun,
 } from "./slices.js"
+
+export { poolView, poolViewSince, maxPoolViewBytes, type PoolView } from "./pool-view.js"

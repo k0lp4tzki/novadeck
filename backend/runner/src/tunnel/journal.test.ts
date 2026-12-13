@@ -165,6 +165,79 @@ describe("the durable pool change journal", () => {
     expect(finished.locked()?.tx).toBe(id(101))
   })
 
+  it("marks a committed change complete only after its exact final receipt and all replies", ({
+    journal,
+    store,
+  }) => {
+    const held = work()
+    journal.begin(held)
+    void store.queries.run`INSERT INTO tunnel_handoffs(tx,slot,by,phase,digest,recipient,count,hash)
+      VALUES(${held.tx},${"a".repeat(26)},${runner(1)},'final',${held.digest},${runner(2)},1,${dropHash([])})`
+    journal.save({ ...held, phase: "committed", pending: [] })
+    const completed = () =>
+      store.queries
+        .get`SELECT json_extract(decision,'$.completed') AS value FROM tunnel_work WHERE tx=${held.tx}`
+        ?.value
+    expect(completed()).toBeNull()
+    void store.queries
+      .run`INSERT INTO tunnel_handoff_receipts(tx,slot,voter,recipient,phase,count,hash,digest)
+      VALUES(${held.tx},${"a".repeat(26)},${runner(1)},${runner(2)},'final',0,${dropHash([])},${held.digest})`
+    journal.delivered(held.tx)
+    expect(completed()).toBeNull()
+    journal.atomic(() => {
+      void store.queries.run`DELETE FROM tunnel_handoff_receipts WHERE tx=${held.tx}`
+      void store.queries
+        .run`INSERT INTO tunnel_handoff_receipts(tx,slot,voter,recipient,phase,count,hash,digest)
+        VALUES(${held.tx},${"a".repeat(26)},${runner(1)},${runner(2)},'final',1,${dropHash([])},${held.digest})`
+      journal.delivered(held.tx)
+    })
+    expect(completed()).toBeTypeOf("number")
+    journal.save({ ...held, phase: "committed", pending: [runner(2)] })
+    expect(completed()).toBeNull()
+    journal.save({ ...held, phase: "committed", pending: [] })
+    expect(completed()).toBeTypeOf("number")
+    const order = completed()
+    journal.delivered(held.tx)
+    expect(completed()).toBe(order)
+  })
+
+  it("preserves a 53 vote and exact decision identity across restart without changing its floor", ({
+    journal,
+    store,
+    path,
+    resources,
+  }) => {
+    const held = { ...work(), revision: 53 }
+    journal.begin(held)
+    journal.stage(held.tx, snapshot(50))
+    journal.stage(held.tx, snapshot(51))
+    journal.save({ ...held, phase: "prepared" })
+    store.close()
+    const reopened = new WorkspaceStore(path)
+    resources.defer(() => reopened.close())
+    const recovered = new PoolJournal(reopened.queries)
+    const vote = recovered.locked()!
+    expect(vote).toMatchObject({
+      revision: 53,
+      phase: "prepared",
+      digest: held.digest,
+      input: held.input,
+    })
+    expect(recovered.snapshot(vote.tx, held.proposal.before[0]!)).toEqual(snapshot(50))
+    expect(() => recovered.save({ ...vote, revision: 52 })).toThrow(/conflicts/)
+    expect(() => recovered.save({ ...vote, revision: 54 })).toThrow(/conflicts/)
+    recovered.save({ ...vote, phase: "committed", pending: [] })
+    expect(recovered.work(vote.tx)).toMatchObject({
+      revision: 53,
+      phase: "committed",
+      digest: held.digest,
+    })
+    expect(
+      reopened.queries.get`SELECT required_revision FROM tunnel_work WHERE tx=${vote.tx}`
+        ?.required_revision,
+    ).toBe(53)
+  })
+
   it("cannot change a transaction's identities, input, proposal, tree or terminal decision", ({
     journal,
   }) => {
@@ -202,6 +275,56 @@ describe("the durable pool change journal", () => {
     expect(journal.outstanding().map(({ tx }) => tx)).toEqual([held.tx, unknown.tx])
   })
 
+  it.for([52, 53])(
+    "keeps rejection revision %s exact across repeated delivery and restart",
+    (revision, { journal, store, path, resources }) => {
+      const held = work()
+      const rejected = work(101)
+      journal.begin(held)
+      journal.reject(rejected.tx, rejected.coordinator, rejected.digest, revision)
+      journal.reject(rejected.tx, rejected.coordinator, rejected.digest, revision)
+      const expected = {
+        tx: rejected.tx,
+        coordinator: rejected.coordinator,
+        digest: rejected.digest,
+        revision,
+      }
+      expect(journal.rejected(rejected.tx)).toEqual(expected)
+      expect(
+        store.queries.get`SELECT required_revision FROM tunnel_work WHERE tx=${rejected.tx}`
+          ?.required_revision,
+      ).toBe(revision)
+      expect(() =>
+        journal.reject(
+          rejected.tx,
+          rejected.coordinator,
+          rejected.digest,
+          revision === 53 ? 52 : 53,
+        ),
+      ).toThrow(/conflicts/)
+      expect(journal.locked()?.tx).toBe(held.tx)
+      store.close()
+      const reopened = new WorkspaceStore(path)
+      resources.defer(() => reopened.close())
+      const recovered = new PoolJournal(reopened.queries)
+      recovered.prune({ orphans: true })
+      expect(recovered.rejected(rejected.tx)).toEqual(expected)
+      expect(() => recovered.begin(rejected)).toThrow(/conflicts/)
+      expect(recovered.locked()?.tx).toBe(held.tx)
+    },
+  )
+
+  it("rejects invalid rejection floors without writing a partial replay row", ({ journal }) => {
+    const rejected = work(101)
+    for (const revision of [0, 1.5, Number.MAX_SAFE_INTEGER + 1])
+      expect(() =>
+        journal.reject(rejected.tx, rejected.coordinator, rejected.digest, revision),
+      ).toThrow()
+    expect(journal.rejected(rejected.tx)).toBeUndefined()
+    expect(journal.work(rejected.tx)).toBeUndefined()
+    expect(journal.locked()).toBeUndefined()
+  })
+
   it("persists an early abort without inventing a proposal, and rejects late prepare after restart", ({
     journal,
     store,
@@ -217,6 +340,7 @@ describe("the durable pool change journal", () => {
       tx: rejected.tx,
       coordinator: rejected.coordinator,
       digest: rejected.digest,
+      revision: 52,
     })
     expect(journal.work(rejected.tx)).toBeUndefined()
     expect(journal.locked()).toEqual(held)
