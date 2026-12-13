@@ -15,7 +15,13 @@ import { buildFiles, readBuild, writeBuild } from "./build.js"
 import { newKeys } from "./keys.js"
 import type { Link, LinkHost, LinkHostOptions } from "./link.js"
 import type { TunnelRecord, TunnelRecords } from "./records.js"
-import { keyVerdict, Tunnel, type TunnelOptions, type TunnelSocket } from "./tunnel.js"
+import {
+  keyVerdict,
+  Tunnel,
+  type PoolHost,
+  type TunnelOptions,
+  type TunnelSocket,
+} from "./tunnel.js"
 
 // The tunnel against a scripted relay (architecture/tunnel-design.md, §8 "Host tests"): its
 // control sockets, `/version` and `/r1/state` answers, and the library's host role, all fakes.
@@ -190,7 +196,7 @@ const scripted = (
       mode: relay.layout === "single" ? "owner" : "open",
       layout: relay.layout,
       slot: relay.layout === "single" ? relay.bound : null,
-      channels: [1],
+      channels: [2],
       time: Date.now(),
       ...answer,
     })
@@ -204,6 +210,9 @@ const scripted = (
   }
   let answer: "dialing" | "busy" | "throws" = "dialing"
   const host: LinkHost = {
+    fencePins: vi.fn<LinkHost["fencePins"]>(),
+    resumePins: vi.fn<LinkHost["resumePins"]>(),
+    refreshPins: vi.fn<LinkHost["refreshPins"]>(),
     open: (token) => {
       if (answer === "throws") throw new TypeError("Invalid character in header content")
       opened.push(token)
@@ -302,6 +311,7 @@ const scripted = (
     controls,
     opened,
     hosts,
+    host,
     records,
     closed,
     people,
@@ -336,6 +346,90 @@ describe("the tunnel against its relay", () => {
   afterEach(() => {
     vi.useRealTimers()
   })
+
+  for (const rotation of ["pending", "change-secret", "retry"] as const) {
+    it(`admits and finishes ${rotation} recovery on an open relay with a leftover owner secret`, async ({
+      resources,
+    }) => {
+      const store = new WorkspaceStore()
+      resources.defer(() => store.close())
+      store.tunnel.keys(newKeys(), Date.now(), "5fb9425c-19a7-42d2-b8b5-4588d3a893a8")
+      store.tunnel.set({ enabled: true, secret: "s".repeat(32), secretRelay: relayUrl })
+      store.tunnel.rotate(rotation !== "pending", "A".repeat(22))
+      if (rotation === "retry") store.tunnel.set({ secret: "r".repeat(32), secretRelay: relayUrl })
+      expect(store.tunnel.rotation()).toBe(rotation)
+      const { tunnel, controls, relay } = scripted(undefined, { records: store.tunnel })
+      resources.defer(() => tunnel.close())
+      relay.version = { protocols: ["r2"], maxHosts: 16, mode: "open" }
+      const admitted = vi.fn<PoolHost["admitted"]>((_record, origin) => {
+        expect(store.tunnel.get()).toMatchObject({ origin, epoch: "A".repeat(22) })
+        store.tunnel.finishRotation()
+      })
+      tunnel.attachPool({
+        hostingChanged: () => {},
+        updateRequired: () => undefined,
+        multiple: () => false,
+        pins: () => undefined,
+        admitted,
+        edited: () => {},
+        issuer: async () => null,
+        canForget: () => true,
+        canHost: () => true,
+        removal: () => undefined,
+      })
+      tunnel.start()
+      await settle()
+      expect(tunnel.status().mode).toBe("open")
+      expect(controls()).toHaveLength(1)
+      expect(store.tunnel.rotation()).toBe(rotation)
+      expect(admitted).not.toHaveBeenCalled()
+      controls()[0]!.admit()
+      expect(admitted).toHaveBeenCalledOnce()
+      expect(store.tunnel.rotation()).toBeUndefined()
+      expect(tunnel.status()).toMatchObject({ connected: true, mode: "open" })
+      expect(tunnel.status().recovery).toBeUndefined()
+    })
+  }
+
+  for (const multiple of [false, true]) {
+    it(`names only the affected computers in owner recovery (shared=${multiple})`, async ({
+      resources,
+    }) => {
+      const store = new WorkspaceStore()
+      resources.defer(() => store.close())
+      store.tunnel.keys(newKeys(), Date.now(), "5fb9425c-19a7-42d2-b8b5-4588d3a893a8")
+      store.tunnel.set({ enabled: true, secret: "s".repeat(32), secretRelay: relayUrl })
+      store.tunnel.rotate(true, "A".repeat(22))
+      const { tunnel, controls, relay } = scripted(undefined, { records: store.tunnel })
+      resources.defer(() => tunnel.close())
+      relay.version = { protocols: ["r2"], maxHosts: 16, mode: "owner" }
+      let update: string | undefined
+      tunnel.attachPool({
+        hostingChanged: () => {},
+        updateRequired: () => update,
+        multiple: () => multiple,
+        pins: () => undefined,
+        admitted: () => {},
+        edited: () => {},
+        issuer: async () => null,
+        canForget: () => true,
+        canHost: () => true,
+        removal: () => undefined,
+      })
+      tunnel.start()
+      await settle()
+      expect(controls()).toHaveLength(0)
+      expect(tunnel.status()).toMatchObject({
+        recovery: "change-secret",
+        problem: multiple
+          ? "Change the relay's secret before reconnecting the other machines."
+          : "Change the relay's secret before reconnecting this computer.",
+      })
+      update = "Run Forget every phone again to finish leaving the old pool."
+      expect(tunnel.status().problem).toBe(update)
+      expect(() => tunnel.forget()).not.toThrow()
+    })
+  }
 
   for (const layout of ["wildcard", "single"] as const) {
     for (const length of [256, 257]) {
@@ -471,6 +565,25 @@ describe("the tunnel against its relay", () => {
     people.signIn = { device: "id" }
     const request = { code, name: "Phone", deviceId: "p".repeat(22), publicKey: new Uint8Array(65) }
     expect(await hosts[0]!.bootstrap.signIn(request)).toEqual({ refused: "code" })
+    tunnel.close()
+  })
+
+  it("restores the pin fence before any open and only resumes on a decision", async () => {
+    const { tunnel, controls, host, hosts, relay } = scripted()
+    relay.version = { protocols: ["r2"], maxHosts: 16 }
+    tunnel.set({ enabled: true })
+    await settle()
+    tunnel.fence()
+    controls()[0]!.admit()
+    expect(hosts[0]!.versions).toEqual([2])
+    expect(host.fencePins).toHaveBeenCalledOnce()
+    tunnel.refreshPins()
+    expect(host.refreshPins).not.toHaveBeenCalled()
+    await expect(tunnel.invite()).rejects.toMatchObject({ code: "CONFLICT" })
+    tunnel.resume()
+    expect(host.resumePins).toHaveBeenCalledOnce()
+    tunnel.refreshPins("phone")
+    expect(host.refreshPins).toHaveBeenCalledWith("phone")
     tunnel.close()
   })
 
@@ -2242,7 +2355,7 @@ describe("what the UI follows (revision 47)", () => {
 
   it("says which side needs an update where the relay shares no channel version", async () => {
     const newer = scripted()
-    newer.relay.version = { channels: [2] }
+    newer.relay.version = { channels: [3] }
     newer.tunnel.set({ enabled: true })
     await settle()
     newer.controls()[0]!.admit()
@@ -2263,7 +2376,7 @@ describe("what the UI follows (revision 47)", () => {
     // Versions that interleave: the library calls it this build's to update (`update-host`), and
     // so does the status.
     const mixed = scripted()
-    mixed.relay.version = { channels: [2] }
+    mixed.relay.version = { channels: [1, 3] }
     Object.assign(mixed.link, { channelVersions: [1, 3] })
     mixed.tunnel.set({ enabled: true })
     await settle()
@@ -2272,7 +2385,7 @@ describe("what the UI follows (revision 47)", () => {
     mixed.tunnel.close()
     const older = scripted()
     // This build speaks 2 and 3 and accepts nothing older; the relay's loader speaks 1.
-    Object.assign(older.link, { channelVersions: [2, 3], oldestSafeVersion: 2 })
+    older.relay.version = { channels: [1] }
     older.tunnel.set({ enabled: true })
     await settle()
     older.controls()[0]!.admit()
