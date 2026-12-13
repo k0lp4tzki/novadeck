@@ -1029,6 +1029,51 @@ describe("durable pool votes and decisions", () => {
     expect(coordinator.applied).toBe(0)
   })
 
+  it.for(["status", "commit"] as const)(
+    "stops before reading the journal for a late %s reply",
+    async (kind, { resources }) => {
+      const net = network(resources)
+      const runner = kind === "status" ? b : a
+      const source = net.nodes.get(runner)!
+      const { send } = net.options(runner)
+      let reply: LinkTunnelAnswer | undefined
+      net.restart(runner, {
+        send: async (to, input) => {
+          const answer = await send(to, input)
+          if (input.kind === kind) {
+            reply = answer
+            source.engine.close()
+            source.store.close()
+          }
+          return answer
+        },
+      })
+      await prepareBoth(net)
+      if (kind === "commit") {
+        await source.engine.advance(tx)
+        await source.engine.advance(tx)
+      }
+      expect(reply?.result).toBe(kind === "commit" ? "committed" : "prepared")
+    },
+  )
+
+  it("stops a voter waiting for its handoff before reading the journal again", async ({
+    resources,
+  }) => {
+    const net = network(resources)
+    net.state.handoffOffline = true
+    const voter = net.nodes.get(b)!
+    voter.engine.receive(a, prepare(b))
+    const running = voter.engine.advance(tx)
+    expect(net.state.handed).toContainEqual({ from: b, to: a, phase: "vote" })
+    voter.engine.close()
+    const work = vi.spyOn(voter.journal, "work")
+    resources.defer(() => work.mockRestore())
+    await running
+    expect(work).not.toHaveBeenCalled()
+    expect(voter.journal.locked()?.tx).toBe(tx)
+  })
+
   it("does not turn a closed coordinator's in-flight prepare into a decision", async ({
     resources,
   }) => {

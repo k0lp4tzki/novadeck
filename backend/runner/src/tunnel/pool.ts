@@ -186,6 +186,7 @@ export class Pool implements PoolHost {
     this.state = new PoolState(store, journal, self, options.relay ?? defaultRelay)
     this.handoffs = new PoolHandoffs(store.queries, {
       runner: here,
+      signal: this.stop.signal,
       atomic: (fn) => journal.atomic(fn),
       context: (page) => {
         const work = journal.work(page.tx)
@@ -342,6 +343,7 @@ export class Pool implements PoolHost {
       phones: () => tunnel.status().phones,
       fresh: (tx) => this.fresh(tx),
       discard: (tx) => {
+        if (this.closed) return
         if (!journal.work(tx)) journal.discard(tx)
       },
       candidate: (tx, output) => this.candidate(tx, output),
@@ -492,9 +494,10 @@ export class Pool implements PoolHost {
   }
 
   private peer(id: string): AdmissionPeer | undefined {
+    if (this.closed) return undefined
     const record = this.options.store.links.find(id)
     const session = this.options.links.poolSession(id)
-    if (this.closed || !record || record.removedAt !== undefined || !session) return undefined
+    if (!record || record.removedAt !== undefined || !session) return undefined
     return {
       runnerId: id,
       edge: credentialId(record.reach),
@@ -530,11 +533,11 @@ export class Pool implements PoolHost {
   }
 
   private authorizedEdge(id: string, edge: string, recovery = false): boolean {
+    if (this.closed) return false
     const { links, store } = this.options
     const session = recovery ? links.recoverySession(id) : links.poolSession(id)
     const record = store.links.find(id)
     return (
-      !this.closed &&
       !!session &&
       session.revision >= poolRecoverySince &&
       !!record &&
@@ -764,7 +767,7 @@ export class Pool implements PoolHost {
   }
 
   private async start(tx: string, plan: PoolPlan): Promise<void> {
-    if (this.starting) return conflict()
+    if (this.closed || this.starting) return conflict()
     this.starting = true
     try {
       await this.runChange(tx, plan)
@@ -810,6 +813,7 @@ export class Pool implements PoolHost {
       // until the receiver has checked the exact full input and output snapshots.
       const voters = plan.participants.filter((id) => id !== this.here)
       const offered = await Promise.all(voters.map((id) => this.route(id, { ...input, to: id })))
+      if (this.closed) return conflict()
       if (
         plan.proposal.action === "edge" &&
         offered.some((a) => a.result === "outdated" || a.result === "insecure-link")
@@ -829,6 +833,7 @@ export class Pool implements PoolHost {
       )
         return conflict()
       await this.staging.stage(tx, plan)
+      if (this.closed) return conflict()
       this.options.journal.atomic(() => {
         if (leaving) {
           this.removals.validate(tx, plan)
@@ -843,7 +848,9 @@ export class Pool implements PoolHost {
       })
       if ((await this.changes.wait(tx)).result !== "committed") return conflict()
     } finally {
-      this.discardProbe(tx)
+      // close() releases undecided waiters. Their continuations can run after
+      // the store closes. Recovery prunes orphaned snapshots on the next open.
+      if (!this.closed) this.discardProbe(tx)
     }
   }
 
@@ -853,6 +860,7 @@ export class Pool implements PoolHost {
     from?: string,
     fallback?: readonly PoolRoute[],
   ): Promise<LinkTunnelAnswer> {
+    if (this.closed) return missing
     const work = this.options.journal.work(input.tx)
     const tree = work?.tree ?? this.probes.get(input.tx)?.tree ?? fallback
     if (!tree) return missing
@@ -1455,7 +1463,7 @@ export class Pool implements PoolHost {
 
   async receive(session: Session, input: LinkTunnelInput): Promise<LinkTunnelAnswer> {
     const { journal, links } = this.options
-    if (!links.recoverySessionOn(session)) return { result: "insecure-link" }
+    if (this.closed || !links.recoverySessionOn(session)) return { result: "insecure-link" }
     if (
       !this.options.adoption &&
       !this.shared() &&
