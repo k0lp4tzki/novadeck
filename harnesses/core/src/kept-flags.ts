@@ -1,4 +1,5 @@
 import { type Choice, efforts } from "./harness.js"
+import { shellSafe } from "./prompts.js"
 
 /**
  * Which of a harness's launch flags a resume carries over, and how it reads them off the
@@ -13,6 +14,20 @@ export type KeptFlags = {
   readonly valued: { readonly [spelling: string]: string }
   /** The flags that take none, by each spelling, to the flag a resume gives. */
   readonly bare: { readonly [spelling: string]: string }
+  /**
+   * The flags that take a path or a text, as an agent's own launch flags may (`open_agent`'s
+   * `args`): each time it is given, with any value a resume's quotes carry whole (`shellSafe`,
+   * `resumeLine`), and with each word of a list where the flag takes one (`takesMany`).
+   */
+  readonly texts?: { readonly [spelling: string]: string }
+  /** Words its shim adds to every launch, which a resume's shim adds again: never kept. */
+  readonly shimmed?: readonly string[]
+  /**
+   * Of its config overrides, those an agent's own flags may give whose key isn't kept or
+   * set by Novadeck (`except`, a key or a prefix ending in `.` or `_`): each kept with any
+   * value a resume's quotes carry whole, and given as `give`, which `forgets` names.
+   */
+  readonly configTexts?: { readonly give: string; readonly except: readonly string[] }
   /**
    * The keys of its config overrides (`-c key=value`) that are kept, where it has them, by
    * the spellings of the option, of which the first is the one a resume gives.
@@ -81,18 +96,26 @@ export const keptFlags = (argv: readonly string[], flags: KeptFlags): readonly s
   for (let index = 0; index < argv.length; index += 1) {
     const word = argv[index]!
     if (word === "--") break
-    if (!word.startsWith("-") || word === "-") continue
+    if (!word.startsWith("-") || word === "-" || flags.shimmed?.includes(word)) continue
     const { name, inline } = split(word, flags)
     if (flags.print.includes(name)) return []
     const give = flags.valued[name]
     const bare = flags.bare[name]
+    const texted = flags.texts?.[name]
     const config = flags.config?.options.includes(name)
     const value = (): string | undefined => {
       if (inline !== undefined) return inline
       index += 1
       return argv[index]
     }
-    if (give !== undefined) {
+    if (texted !== undefined) {
+      const values = [value()]
+      if (inline === undefined && flags.takesMany.includes(name))
+        while (index + 1 < argv.length && !/^-./.test(argv[index + 1]!)) values.push(argv[++index])
+      // Each given again on its own, keyed by its value, so a repeated flag keeps every one.
+      for (const one of values)
+        if (one !== undefined && shellSafe(one)) kept.set(`${texted}\0${one}`, [texted, one])
+    } else if (give !== undefined) {
       const text = value()
       if (usable(text)) kept.set(give, [give, text])
     } else if (bare !== undefined) {
@@ -102,8 +125,18 @@ export const keptFlags = (argv: readonly string[], flags: KeptFlags): readonly s
     } else if (config) {
       const text = value()
       const key = text?.split("=", 1)[0]
+      const other = flags.configTexts
       if (usable(text) && key !== undefined && flags.config!.keys.includes(key))
         kept.set(`config:${key}`, [flags.config!.options[0]!, text])
+      else if (
+        other &&
+        text !== undefined &&
+        key &&
+        shellSafe(text) &&
+        !flags.config!.keys.includes(key) &&
+        !other.except.some((one) => (/[._]$/.test(one) ? key.startsWith(one) : key === one))
+      )
+        kept.set(`config:${key}`, [other.give, text])
     } else if (flags.takesValue.includes(name)) {
       if (inline === undefined) index += 1
       if (!flags.takesMany.includes(name)) continue
@@ -144,21 +177,32 @@ export const forgottenUnits = (
 ): readonly (readonly string[])[] =>
   units(kept, flags).filter(([flag, value]) => forgot(flags, flag!, value))
 
+/** Whether `words` give the flag with that value, apart (`--flag value`) or joined (`--flag=value`). */
+const gives = (words: readonly string[], flag: string, value: string | undefined): boolean =>
+  words.some((word, index) =>
+    value === undefined
+      ? word === flag
+      : (word === flag && words[index + 1] === value) || word === `${flag}=${value}`,
+  )
+
 /**
  * The kept words a resume gives beside the `choice` it is asked for: only those the harness
- * forgets, and but for a model or an effort `choice` sets itself, which replace the launch's.
+ * forgets, and but for a model or an effort `choice` sets itself, which replace the launch's,
+ * and those the resume's own flags (`given`, `open_agent`'s `args`) give again.
  */
 export const resumeFlags = (
   kept: readonly string[],
   choice: Choice,
   flags: Pick<KeptFlags, "bare" | "sets" | "forgets">,
+  given: readonly string[] = [],
 ): readonly string[] =>
   forgottenUnits(kept, flags)
     .filter(([flag, value]) => {
       const sets = flags.sets(flag!, value)
       return !(
         (sets === "model" && choice.model !== undefined) ||
-        (sets === "effort" && choice.effort)
+        (sets === "effort" && choice.effort) ||
+        gives(given, flag!, value)
       )
     })
     .flat()

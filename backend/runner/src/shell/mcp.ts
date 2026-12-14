@@ -570,9 +570,9 @@ const openTerminal: Tool<Opened> = {
     additionalProperties: false,
   },
   refuse: (args) =>
-    ["agent", "message", "model", "effort", "lead", "resume"].some((key) => key in args)
+    ["agent", "message", "model", "effort", "lead", "resume", "args"].some((key) => key in args)
       ? "open_terminal starts no agent: call open_agent with agent (and message, model, " +
-        "effort, lead or resume as the user asked)."
+        "effort, lead, resume or args as the user asked)."
       : undefined,
   call: "open",
   request: (args) => picked(args, ["command", "cwd", "title", "focus", "why"]),
@@ -753,7 +753,8 @@ const openAgent: Tool<Opened> = {
     "other questions are yours to settle by your judgement, or to take to the user when the " +
     "answer would change what they asked for. To continue a past session give resume (see its description). " +
     "Give model and effort only when the user asked for them or the brief needs them, and " +
-    "focus only when they asked to see it.",
+    "focus only when they asked to see it. Give args only for a flag of the agent's own " +
+    "that the user or the task needs, such as a plugin folder to load for this session.",
   inputSchema: {
     type: "object",
     properties: {
@@ -790,6 +791,17 @@ const openAgent: Tool<Opened> = {
       },
       model: anyModel,
       effort: effortProperty,
+      args: {
+        type: "array",
+        items: { type: "string", maxLength: 4096 },
+        minItems: 1,
+        maxItems: 64,
+        description:
+          "Flags of the agent's own command line to start it with, each word its own item, " +
+          'as ["--plugin-dir", "/path/to/plugin"]: what the agent offers for one session, ' +
+          "such as a plugin, more folders or a permission mode. Novadeck gives the model, " +
+          "effort, session and task itself, from their fields, and refuses those here.",
+      },
       cwd: cwdProperty,
       title: {
         type: "string",
@@ -818,6 +830,7 @@ const openAgent: Tool<Opened> = {
       "effort",
       "lead",
       "resume",
+      "args",
       "cwd",
       "title",
       "focus",

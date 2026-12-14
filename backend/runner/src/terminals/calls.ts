@@ -2,6 +2,7 @@ import { resolve as resolvePath } from "node:path"
 
 import type { Choice, Effort, Install, Model } from "@novadeck/harness-core/harness"
 import { keptWhole } from "@novadeck/harness-core/kept-flags"
+import { argsRefusal } from "@novadeck/harness-core/launch-args"
 import { commandLine, startLine } from "@novadeck/harness-core/prompts"
 import { isAgentName, type AgentName } from "@novadeck/protocol"
 import type { Trees } from "@novadeck/terminal/pty"
@@ -277,6 +278,11 @@ export class Calls {
       if (barred) return refused(barred)
       const unfit = pinned ? undefined : await this.unfitChoice(request.agent, choice)
       if (unfit) return refused(unfit)
+      if (request.args !== undefined) {
+        const { launch, nonSession } = harnesses[request.agent]
+        const wrong = argsRefusal(request.args, launch.owned, nonSession)
+        if (wrong) return refused(wrong)
+      }
     }
     // Starting an agent is open_agent's: it alone says who leads the agent, and with what task.
     const session = request.command === undefined ? null : sessionLaunch(request.command)
@@ -293,6 +299,15 @@ export class Calls {
       request.agent !== undefined && request.resume === undefined
         ? policy.program?.(request.agent, resolvePath(record.summary.cwd, request.cwd ?? "."))
         : undefined
+    // An agent its policy starts as it sets it up (the tour's) takes no flags of the caller's.
+    if (
+      request.agent !== undefined &&
+      request.args !== undefined &&
+      (word !== undefined ||
+        (policy.flags?.(request.agent, resolvePath(record.summary.cwd, request.cwd ?? "."))
+          .length ?? 0) > 0)
+    )
+      return refused("Agents here start as Novadeck sets them up, so args aren't taken here.")
     const ownSession =
       request.agent !== undefined &&
       request.resume !== undefined &&
@@ -323,6 +338,7 @@ export class Calls {
               choice,
               launchFor(this.host.rows(), request.agent, request.resume),
               transcriptFor(this.host.rows(), request.agent, request.resume),
+              request.args,
             )
         : undefined
     if (request.agent !== undefined && resuming && !resuming.ok)
@@ -398,6 +414,7 @@ export class Calls {
                 request.message !== undefined,
                 policy.flags?.(request.agent, cwd),
                 word,
+                request.args,
               )
     } catch (error) {
       if (!(error instanceof RangeError)) throw error
@@ -649,6 +666,8 @@ export class Calls {
     flags: readonly string[] = [],
     // The word it starts by in place of its harness's own (`OpenPolicy.program`).
     word?: string,
+    // The caller's own flags (`open_agent`'s `args`), after the policy's.
+    args: readonly string[] = [],
   ): Promise<{ readonly command: string; readonly prompted: boolean; readonly nonce?: string }> {
     const { launch } = harnesses[agent]
     const install = withTask ? await this.host.install(agent).catch(() => undefined) : undefined
@@ -657,8 +676,15 @@ export class Calls {
       ? await launch.initialPrompt(startLine(nonce), { install, cwd }).catch(() => undefined)
       : undefined
     const [program = "", ...rest] = prompted ?? launch.start
+    // A prompt after the caller's flags follows `--`, so a flag that takes a list
+    // (`--add-dir a b`) ends before it rather than taking the prompt for one of its own.
+    const ended = args.length > 0 && rest[0] !== undefined && !rest[0].startsWith("-")
     // Right after the program, so before any flag of a prompt's that takes the line.
-    const command = commandLine([word ?? program, ...launch.choose(choice), ...flags, ...rest])
+    const words = [word ?? program, ...launch.choose(choice), ...flags, ...args]
+    // The `--` in quotes, as PowerShell takes a bare one as its own and may drop it.
+    const command = ended
+      ? `${commandLine(words)} "--" ${commandLine(rest)}`
+      : commandLine([...words, ...rest])
     return { command, prompted: prompted !== undefined, ...(withTask && { nonce }) }
   }
 
