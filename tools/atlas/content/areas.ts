@@ -33,6 +33,7 @@ export const roots: Root[] = [
   { token: "backend/runner", dir: "backend/runner", src: "src", node: "runner" },
   { token: "contract/protocol", dir: "contract/protocol", node: "runner" },
   { token: "contract/runner-client", dir: "contract/runner-client", node: "renderer" },
+  { token: "backend/computer-use", dir: "backend/computer-use", node: "computer-use" },
   { token: "backend/relay", dir: "backend/relay", node: "relay" },
   { token: "backend/tour", dir: "backend/tour", node: "runner" },
   { token: "harnesses/core", dir: "harnesses/core", node: "runner" },
@@ -107,6 +108,10 @@ export const notes: Record<string, Note> = {
       { file: `${runner}/workspaces/projects.ts` },
     ],
     docs: ["dev-docs/agent-workspace.md"],
+  },
+  "backend/runner/computer": {
+    purpose: "Who may control the desktop: permission and one holder.",
+    entries: [{ file: `${runner}/computer/computer.ts`, text: "export class Computer" }],
   },
   "backend/runner/companions": {
     purpose:
@@ -215,6 +220,13 @@ export const notes: Record<string, Note> = {
       { file: "contract/runner-client/src/runner.ts", text: "export const connectRunner" },
     ],
     docs: ["dev-docs/backend-api.md"],
+  },
+  "backend/computer-use": {
+    purpose: "Captures the screen and sends input, for the desktop app.",
+    entries: [
+      { file: "backend/computer-use/src/main.rs", text: "fn dispatch(" },
+      { file: "backend/computer-use/src/platform/mod.rs", text: "pub trait Desktop" },
+    ],
   },
   "backend/relay": {
     purpose:

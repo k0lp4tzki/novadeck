@@ -31,6 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
+      computer: ${{ steps.plan.outputs.computer }}
       windows: ${{ steps.plan.outputs.windows }}
       macos: ${{ steps.plan.outputs.macos }}
       held: ${{ steps.plan.outputs.held }}
@@ -137,7 +138,7 @@ jobs:
             browser: true
             command: npm run build:try && npm run poster:try
     # The same steps for every job that checks or tests (`windows` and `macos` below), each
-    # job's matrix saying what it needs: a browser, the relay's tests built, Electron.
+    # job's matrix saying what it needs: a browser, the Rust tests built, Electron.
     steps: &steps
       # Two commits deep: a pull request checks out its merge commit, whose first parent is
       # the base branch as it is now, which the ratchet (scripts/ratchet) reads its budgets against.
@@ -146,12 +147,12 @@ jobs:
         with:
           fetch-depth: 2
 
-      # The toolchain with its retry, the relay's Rust and its build restored, and what the row
+      # The toolchain with its retry, Rust and its builds restored, and what the row
       # asks for: a browser (its system packages on Linux, from their own cache), Electron, fish
       # on each of Linux's test parts, as the runner's tests of the shells the person may pick
       # fall in whichever part their file does (.github/actions/setup, as Nightly Quality). Every job restores the
-      # relay's build; a key it lacks falls back to the newest entry of this platform. Only the
-      # jobs that build the relay's tests save (below): a key is never replaced, and an entry
+      # Rust builds; a key it lacks falls back to the newest entry of this platform. Only the
+      # jobs that build the Rust tests save (below): a key is never replaced, and an entry
       # saved by a job that built no tests left the tests' job compiling them cold beside the
       # PTY tests. A row that runs the runner's tests (`node: runner`) runs on the Node the
       # desktop app runs the runner on (backend/runner/node.json), every other on the repository's.
@@ -165,14 +166,15 @@ jobs:
           electron: ${{ matrix.electron || false }}
           fish: ${{ matrix.shard >= 1 }}
 
-      # The relay's tests compile here, alone, before the tests run in parallel: compiled cold
+      # Both Rust packages compile their tests here, before the tests run in parallel: compiled cold
       # beside them they took the CPU the native PTY tests wait on (Windows, 1/3).
-      - name: Build Relay Tests
+      - name: Build Rust Tests
         id: relay-build
         if: matrix.relay
         shell: bash
-        working-directory: backend/relay
-        run: cargo test --locked --no-run
+        run: |
+          (cd backend/relay && cargo test --locked --no-run)
+          (cd backend/computer-use && cargo test --locked --no-run)
 
       # Three minutes inside the job's own limit, so a hung test ends this step and the
       # failures' upload below still runs, rather than the whole job being cancelled.
@@ -203,6 +205,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             backend/relay/target
+            backend/computer-use/target
           key: ${{ steps.setup.outputs.rust-key }}
 
       # A failed UI spec leaves its screenshot, and its trace when one was recorded.
@@ -228,6 +231,79 @@ jobs:
           name: retried-${{ runner.os }}${{ matrix.shard && format('-{0}', matrix.shard) || '' }}-${{ github.run_attempt }}
           path: test-results/retried/
           retention-days: 30
+
+  # Exercise the helper against an Electron window on each supported desktop.
+  # Keep the GNOME 46.2 portal on Ubuntu 24.04. KDE needs Plasma 6 (6.6 on
+  # Ubuntu 26.04). KWin 5.27 granted control but its virtual output sent no frames.
+  computer:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.outputs.computer != 'false' }}
+    name: Computer use (${{ matrix.desktop }})
+    runs-on: ${{ matrix.desktop == 'KDE' && 'ubuntu-26.04' || 'ubuntu-24.04' }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        desktop: [GNOME, KDE, wlroots, x11]
+    steps:
+      - name: Check Out Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set Up
+        uses: ./.github/actions/setup
+        with:
+          rust: true
+          electron: true
+
+      # GNOME and KDE share through PipeWire and their portals. Sway speaks wlroots'
+      # protocols directly. None needs a GPU or a login session.
+      - name: Install Desktop
+        timeout-minutes: 7
+        env:
+          DESKTOP: ${{ matrix.desktop }}
+        run: |
+          portal=(pipewire wireplumber xdg-desktop-portal python3-gi gir1.2-atspi-2.0 at-spi2-core)
+          case "$DESKTOP" in
+            GNOME) packages=("${portal[@]}" gnome-shell xdg-desktop-portal-gnome) ;;
+            KDE) packages=("${portal[@]}" kwin-wayland xdg-desktop-portal-kde plasma-workspace qt6-wayland qml6-module-org-kde-kirigami) ;;
+            wlroots) packages=(sway) ;;
+            x11) packages=(xvfb xauth libxtst6) ;;
+            *) exit 1 ;;
+          esac
+          # A third-party feed on the image can fail even when Ubuntu is reachable.
+          ubuntu=/etc/apt/sources.list.d/ubuntu.sources
+          [[ -f $ubuntu ]] || ubuntu=/etc/apt/sources.list
+          sources=(-o "Dir::Etc::sourcelist=$ubuntu" -o Dir::Etc::sourceparts=-)
+          sudo apt-get "${sources[@]}" update -qq
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get "${sources[@]}" install -y --no-install-recommends \
+            dbus-daemon libgl1-mesa-dri libgtk-3-0t64 libasound2t64 "${packages[@]}"
+
+      # KWin only streams OpenGL outputs. Give it the VM's virtual graphics device.
+      - name: Set Up Virtual Graphics
+        if: matrix.desktop == 'KDE'
+        run: |
+          sudo modprobe vgem
+          sudo udevadm settle
+          for device in /dev/dri/card* /dev/dri/renderD*; do
+            [[ $(readlink -f "/sys/class/drm/${device##*/}/device") == */vgem* ]] || continue
+            sudo setfacl -m "u:$(id -un):rw" "$device"
+          done
+
+      # Leave time for the screenshots and logs even if Electron hangs.
+      - name: Test Desktop Input
+        timeout-minutes: 6
+        env:
+          COMPUTER_SMOKE_OUTPUT: ${{ runner.temp }}/computer
+          DESKTOP: ${{ matrix.desktop }}
+        run: node apps/desktop/scripts/computer-smoke.mjs "$DESKTOP"
+
+      - name: Upload Desktop Failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: computer-${{ matrix.desktop }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/computer
+          retention-days: 7
 
   # Windows's tests, unless the plan says the change can't break them: the `system` packages it
   # affects in one job (`test:system`, as the root's `test` runs them), or, where it says `all`
@@ -414,7 +490,7 @@ jobs:
   # fail it.
   test:
     name: Test
-    needs: [plan, quality, windows, macos, contract]
+    needs: [plan, quality, computer, windows, macos, contract]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 1
@@ -424,6 +500,8 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           QUALITY_RESULT: ${{ needs.quality.result }}
           CONTRACT_RESULT: ${{ needs.contract.result }}
+          COMPUTER_RESULT: ${{ needs.computer.result }}
+          COMPUTER_PLANNED: ${{ needs.plan.outputs.computer != 'false' }}
           WINDOWS_RESULT: ${{ needs.windows.result }}
           # A plan that failed or left its outputs out runs both: planned unless it said not.
           WINDOWS_PLANNED: ${{ needs.plan.outputs.windows != 'false' }}
@@ -440,7 +518,7 @@ jobs:
             echo "draft: macOS not run, mark ready to run it" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
             exit 1
           fi
-          for job in "Windows $WINDOWS_PLANNED $WINDOWS_RESULT" "macOS $MACOS_PLANNED $MACOS_RESULT"; do
+          for job in "Computer $COMPUTER_PLANNED $COMPUTER_RESULT" "Windows $WINDOWS_PLANNED $WINDOWS_RESULT" "macOS $MACOS_PLANNED $MACOS_RESULT"; do
             read -r name planned result <<< "$job"
             case "$planned $result" in
               "true success" | "false skipped") ;;
