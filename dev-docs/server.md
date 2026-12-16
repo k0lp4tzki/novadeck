@@ -104,9 +104,9 @@ address as the public URL:
 (`ssh -L 8787:127.0.0.1:8787 box`).
 
 Plain **http** at a LAN IP or hostname (not localhost) is an **insecure** browser context:
-`crypto.randomUUID` is missing there, though WebSockets may still open. The served page injects
-`crypto-randomuuid-polyfill.js` so the RPC client can handshake anyway. Clipboard, microphone, and
-`Secure` cookies for other origins still want https.
+`crypto.randomUUID` is missing there, though WebSockets may still open. The web page loads
+`crypto-randomuuid-polyfill.js` before its own scripts, so the app can start. Clipboard,
+microphone, and `Secure` cookies for other origins still want https.
 
 ## The command
 
