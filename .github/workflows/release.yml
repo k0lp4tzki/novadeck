@@ -383,15 +383,16 @@ jobs:
   #
   # Gradle signs, so the build's own code runs while the key is on the runner: the keystore is a
   # file in RUNNER_TEMP from Write Keystore until Remove Keystore, which runs whatever happened,
-  # and its passwords are in Build App's environment alone. No Gradle cache is restored or saved
-  # here. The Mobile workflow builds and checks a release the same way on every pull request that
-  # touches the app, with a key made for the run.
+  # and its passwords are in Build App's environment alone. So everything is downloaded before
+  # the key is there: Build Unsigned builds the whole app with no key, and Build App builds it
+  # again offline to sign it. The Mobile workflow builds and checks a release the same way on
+  # every pull request that touches the app, with a key made for the run.
   android:
     name: Android
     if: needs.prepare.outputs.package == 'true' && vars.ANDROID_RELEASE_SIGNING == 'true'
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 50
     environment: android-signing
     permissions:
       contents: read
@@ -439,6 +440,40 @@ jobs:
             echo "code=$code"
           } >> "$GITHUB_OUTPUT"
 
+      # What Maven Central and Google's Maven serve, so a release asks them only for what changed.
+      # Only the files and Gradle's index of them, never what Gradle compiled from them, which
+      # would run beside the key unchecked: each file is held to its checksum in
+      # gradle/verification-metadata.xml whenever Gradle uses it, one from here included. That
+      # file names every dependency, so it is the key. Only main's own runs write what main reads.
+      - name: Restore Android Downloads
+        id: downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: &android-downloads |
+            ~/.gradle/caches/modules-2/files-*
+            ~/.gradle/caches/modules-2/metadata-*
+          key: android-downloads-${{ hashFiles('apps/mobile/android/gradle/verification-metadata.xml') }}
+          restore-keys: android-downloads-
+
+      # The app with no key, which downloads all that Build App needs.
+      - name: Build Unsigned
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.name }}
+          VERSION_CODE: ${{ steps.version.outputs.code }}
+        run: |
+          apps/mobile/scripts/gradle-retry.sh --console=plain --no-daemon --dependency-verification=strict \
+            -PnovadeckVersionName="$VERSION_NAME" -PnovadeckVersionCode="$VERSION_CODE" :app:assembleRelease
+
+      # Before the key is written, so nothing of it can be in here. A cache that can't be saved
+      # only means the next release downloads again.
+      - name: Save Android Downloads
+        if: steps.downloads.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: *android-downloads
+          key: ${{ steps.downloads.outputs.cache-primary-key }}
+
       - name: Write Keystore
         env:
           ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
@@ -471,7 +506,9 @@ jobs:
               exit 1
             fi
           done
-          NOVADECK_ANDROID_KEYSTORE="$RUNNER_TEMP/android-signing/release.p12" ./gradlew --console=plain --no-daemon \
+          # Offline: it has all it needs, so no server can fail it while the key is here.
+          NOVADECK_ANDROID_KEYSTORE="$RUNNER_TEMP/android-signing/release.p12" ./gradlew --console=plain --no-daemon --offline \
+            --dependency-verification=strict \
             -PnovadeckVersionName="$VERSION_NAME" -PnovadeckVersionCode="$VERSION_CODE" :app:assembleRelease
           mkdir -p "$RUNNER_TEMP/android"
           cp app/build/outputs/apk/release/app-release.apk "$RUNNER_TEMP/android/novadeck-android.apk"

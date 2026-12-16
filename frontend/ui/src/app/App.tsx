@@ -3,6 +3,7 @@ import { watchPerson } from "@novadeck/core/person"
 import type { Backend, BackendSelection, CreateBackend, TerminalKey } from "@novadeck/core/port"
 import { activeProject } from "@novadeck/core/state"
 import { createStore } from "@novadeck/core/store"
+import { defaultTerminalColumns } from "@novadeck/core/types"
 import type { WorksMade } from "@novadeck/core/works"
 import { failViewLoads } from "@novadeck/items/lazy-view"
 import { missViewerFrame } from "@novadeck/items/viewer-frame"
@@ -23,6 +24,7 @@ import { HashRouter, MemoryRouter } from "react-router"
 import { dictationKeys } from "../interaction/shortcuts"
 import { cancelTerminalTransition } from "../layouts/transition"
 import { elsewhereSessionsText } from "../projects/session-marks"
+import { ComputerUse } from "../shell/ComputerUse"
 import { markLayout, useDesktop } from "../shell/desktop"
 import { HistoryDropNotice } from "../shell/HistoryDot"
 import { sidebarVisible } from "../shell/shell-state"
@@ -351,10 +353,20 @@ export const WorkspaceApp = ({ panel }: Pick<AppProps, "panel"> = {}): React.JSX
       sidebarBack: state.shell.sidebarBack,
       fontSize: state.preferences.fontSize,
       fontFamily: state.preferences.fontFamily ?? "",
+      terminalWidth: state.preferences.terminalWidth ?? defaultTerminalColumns,
       enabledViews: state.preferences.enabledViews,
     }
   }, shallowEqual)
-  const { zen, sidebar, sidebarCollapsed, sidebarPanel, fontSize, fontFamily, enabledViews } = shell
+  const {
+    zen,
+    sidebar,
+    sidebarCollapsed,
+    sidebarPanel,
+    fontSize,
+    fontFamily,
+    terminalWidth,
+    enabledViews,
+  } = shell
   // A phone has no Zen: its screen is the terminal already. A window that narrows to the phone's
   // layout in Zen leaves it.
   useEffect(() => {
@@ -381,8 +393,12 @@ export const WorkspaceApp = ({ panel }: Pick<AppProps, "panel"> = {}): React.JSX
   useLeaveHiddenWorktrees(worktreesShown)
   // The terminals' font follows Preferences.
   useEffect(() => {
-    backend.setFont({ size: fontSize, ...(fontFamily && { family: fontFamily }) })
-  }, [backend, fontSize, fontFamily])
+    backend.setFont({
+      size: fontSize,
+      ...(fontFamily && { family: fontFamily }),
+      columns: terminalWidth,
+    })
+  }, [backend, fontSize, fontFamily, terminalWidth])
   // The order the person left the rail's toggles in, kept for their next visit.
   // The person's, so it follows another device's change (core's person.ts).
   const [railOrder, setRailOrder] = useState(readSidebarOrder)
@@ -509,7 +525,10 @@ export const WorkspaceApp = ({ panel }: Pick<AppProps, "panel"> = {}): React.JSX
             <WorkspaceOverlays />
             <HistoryDropSection />
             <MainSyncNotices />
-            {voice && <DictationOverlay controller={voice} keys={dictationKeys()} />}
+            <div className="pointer-events-none fixed inset-x-0 bottom-10 z-40 flex flex-col items-center gap-2">
+              {voice && <DictationOverlay controller={voice} keys={dictationKeys()} />}
+              {backend.computer && <ComputerUse computer={backend.computer} />}
+            </div>
             <PanelSection panel={panel} />
           </main>
         </InboxHost>

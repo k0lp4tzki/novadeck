@@ -8,6 +8,7 @@ import { context, describe, expect, it } from "../../test"
 import { type Package, workspacePackages } from "../../workspace/platform.ts"
 import { changeCommit } from "./main.ts"
 import {
+  computerSmoke,
   type Facts,
   filters,
   invocations,
@@ -162,6 +163,8 @@ describe("Quality's systems", () => {
             PLAN_RESULT: "success",
             QUALITY_RESULT: "success",
             CONTRACT_RESULT: "success",
+            COMPUTER_PLANNED: "false",
+            COMPUTER_RESULT: "skipped",
             WINDOWS_PLANNED: String(planned.windows),
             WINDOWS_RESULT: "success",
             MACOS_PLANNED: String(planned.macos),
@@ -580,11 +583,43 @@ describe("the plan script", () => {
   })
 })
 
+describe("the computer smoke tests", () => {
+  it.each([
+    "backend/computer-use/src/platform/x11.rs",
+    "backend/computer-use/src/platform/windows.rs",
+    "backend/computer-use/Cargo.lock",
+    "apps/desktop/src/main/computer/control.ts",
+    "apps/desktop/scripts/computer-smoke.mjs",
+    "apps/desktop/scripts/computer-smoke/share.py",
+  ])("runs every desktop when %s changes", (file) => {
+    expect(computerSmoke(["README.md", file])).toBe(true)
+  })
+
+  it("leaves other changes alone, even in the desktop app and CI", () => {
+    expect(
+      computerSmoke([
+        "apps/desktop/src/main/index.ts",
+        "backend/computer-use/README.md",
+        "apps/desktop/scripts/smoke.mjs",
+        ".github/workflows/quality.yml",
+        "pnpm-lock.yaml",
+      ]),
+    ).toBe(false)
+    expect(computerSmoke([])).toBe(false)
+  })
+
+  it("runs when the diff is unavailable", () => {
+    expect(computerSmoke(undefined)).toBe(true)
+  })
+})
+
 describe("Quality's Test gate", () => {
   const passed = {
     PLAN_RESULT: "success",
     QUALITY_RESULT: "success",
     CONTRACT_RESULT: "success",
+    COMPUTER_PLANNED: "true",
+    COMPUTER_RESULT: "success",
     WINDOWS_PLANNED: "true",
     WINDOWS_RESULT: "success",
     MACOS_PLANNED: "true",
@@ -651,6 +686,8 @@ describe("Quality's Test gate", () => {
     ["a check or a Linux test failed", { QUALITY_RESULT: "failure" }],
     ["the contract doesn't fit its window", { CONTRACT_RESULT: "failure" }],
     ["the Linux jobs were cancelled", { QUALITY_RESULT: "cancelled" }],
+    ["a computer smoke test failed", { COMPUTER_RESULT: "failure" }],
+    ["the computer smoke tests were planned and skipped", { COMPUTER_RESULT: "skipped" }],
     ["Windows failed", { WINDOWS_RESULT: "failure" }],
     ["macOS was cancelled", { MACOS_RESULT: "cancelled" }],
     // Planned, but skipped: Linux failed first, or a condition went wrong.
@@ -668,6 +705,12 @@ describe("Quality's workflow", () => {
     const end = workflow.indexOf("\n  # ", start + 1)
     return workflow.slice(start, end < 0 ? undefined : end)
   }
+
+  it("gates the desktop input tests on the plan", () => {
+    expect(job("computer")).toContain("needs.plan.outputs.computer != 'false'")
+    expect(job("computer")).toContain("desktop: [GNOME, KDE, wlroots, x11, Windows]")
+    expect(job("test")).toContain("COMPUTER_PLANNED: ${{ needs.plan.outputs.computer != 'false' }}")
+  })
 
   it("starts macOS's tests only once every Linux job has passed", () => {
     expect(job("macos")).toContain("needs: [plan, quality]")
@@ -759,6 +802,8 @@ describe("Quality's workflow", () => {
       PLAN_RESULT: "success",
       QUALITY_RESULT: "success",
       CONTRACT_RESULT: "success",
+      COMPUTER_PLANNED: "false",
+      COMPUTER_RESULT: "skipped",
       WINDOWS_PLANNED: "false",
       WINDOWS_RESULT: "skipped",
       MACOS_PLANNED: "false",
@@ -769,7 +814,7 @@ describe("Quality's workflow", () => {
   })
 
   it("has the gate wait on every test job, and the contract's check", () => {
-    expect(job("test")).toContain("needs: [plan, quality, windows, macos, contract]")
+    expect(job("test")).toContain("needs: [plan, quality, computer, windows, macos, contract]")
   })
 
   // The tags the check compares with are only in the whole history; the base, as the next
@@ -862,7 +907,7 @@ describe("Quality's workflow", () => {
 
   it("gives each row's tests their time: macOS's whole suite 40 and 55, its system packages 30", () => {
     expect(job("quality")).toContain(
-      "runner.os == 'macOS' && (matrix.command == 'npm run test:macos2' && 55 || matrix.command == 'npm run test:macos3' && 55 || matrix.command == 'npm run test:macos1' && 40 || 30) || runner.os == 'Windows' && matrix.shard == 0 && 22 ||",
+      "runner.os == 'macOS' && (matrix.command == 'npm run test:macos2' && 55 || matrix.command == 'npm run test:macos3' && 55 || matrix.command == 'npm run test:macos1' && 40 || 30) ||",
     )
     expect(job("macos")).toContain(
       "timeout-minutes: ${{ matrix.command == 'npm run test:macos2' && 65 || matrix.command == 'npm run test:macos3' && 65 || matrix.command == 'npm run test:macos1' && 50 || 40 }}",
@@ -943,6 +988,7 @@ describe("Quality's workflow", () => {
       }
       const step = Number(evaluate(tests, { runner, matrix: row }))
       const whole = Number(evaluate(ofJob(id), { runner, matrix: row }))
+      if (runner.os === "Windows") expect(step, String(row.name)).toBe(27)
       expect(step, `${id} ${String(row.name)}`).toBeGreaterThan(0)
       expect(whole, `${id} ${String(row.name)}`).toBeGreaterThanOrEqual(step + 10)
     }

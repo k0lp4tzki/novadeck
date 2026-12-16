@@ -1031,7 +1031,7 @@ helper if you need one, so your own context stays clean" (subagents in 2, none i
 turns). "You can spawn other agents if you need to" brought in no agent in 3 of 3 given 20 turns,
 the agent doing the work alone, as it may.
 
-`open_agent({ agent, message?, model?, effort?, lead?, resume?, cwd?, title?, focus? })`
+`open_agent({ agent, message?, model?, effort?, lead?, resume?, args?, cwd?, title?, focus? })`
 opens a terminal running that agent. Without `message` the agent just starts at its prompt;
 with it, `message` is its first task (see [Starting a task](#starting-a-task)). The caller
 sets `lead` from what the person asked: true, the default with a message, makes the caller
@@ -1058,6 +1058,37 @@ the caller's folder, as ever): Claude Code takes a conversation's project, memor
 instructions from the folder it runs in. A `cwd` the caller gives still wins. The answer
 says whether the caller leads the agent. Its `title` is the opener's (see
 [Naming](#naming)).
+
+`args` are flags of the agent's own command line beyond Novadeck's, each word its own item
+(`["--plugin-dir", "/path/to/plugin"]`): a plugin to try for one session, more folders, a
+permission mode. One list for every harness, passed as given, so each offers what its own
+command line does. They go after the model and effort (and before a resume's session words),
+with `--` before a task's start prompt, so a flag that takes a list (`--add-dir a b`) ends
+there. The runner refuses what its harness's `LaunchProfile.owned`
+(`harness-core/launch-args.ts`) names: the flags Novadeck sets itself or takes in a field
+(model, effort, the session, the task, the folder), print, help and version flags, and the
+flags a probe showed cut the agent off from Novadeck's tools or hooks (Claude Code's `--bare`,
+`--safe-mode`, `--restricted`, `--strict-mcp-config`, opencode's `--pure`, pi's `--no-tools`
+and `--tools`) or replace what Novadeck passes (Claude Code's and Antigravity's `--settings`,
+Codex's `-c` on the keys its shim sets). A word must hold only what every shell passes on as
+it is in quotes (`shellSafe`): no `\`, quote, `$`, `%`, `!`, `;`, `&`, `^` or backtick, so
+Windows paths take forward slashes and settings go in a file; nor `<` or `>`, which PowerShell
+may hand a Windows shim unquoted, nor an empty word, which Windows PowerShell drops. A word
+that isn't an option's value (by its harness's `takesValue`) can't be one of its commands
+(`nonSession.commands`, or `owned.commands`, as Codex's `exec` and `resume`), and a short flag
+with its value attached (`-mo3`) is read as clap and Commander read it. A policy that starts
+agents as it sets them up (the tour's) takes none. A start with `args` asks no one: what an
+agent may do is the person's to set in their harness, where an agent allowed a shell could start
+one with any flags anyway, so the refusals only keep flags that would break Novadeck's own
+wiring. A resume gives back those
+of them the harness forgets (`texts` and `configTexts` in its `KeptFlags`, probed by
+`e2e/probes/launch-args.e2e.ts`): Claude Code's `--plugin-dir`, `--mcp-config` and tool rules
+(`--tools`, `--allowed-tools`, `--disallowed-tools`), Codex's `--add-dir`, `--profile` and
+config overrides on keys neither kept nor Novadeck's, pi's `--append-system-prompt` and
+`--skill`; never a word the shim adds itself (`shimmed`). Not Claude Code's `--add-dir`: it asks
+about the folder in a dialog at every start, "No" its default, which holds the agent ("Waiting
+at its startup screen") until the person answers, so a resume, which may be a wake-up nobody
+watches, leaves it out. Nor pi's `-e`: an extension given again adds no tool to the session.
 
 `open_terminal({ command?, cwd?, title?, focus? })` is the generic form: a plain shell or
 a command, never a lead. It runs no agent: a `command` that does (a bare `claude`, `codex`
@@ -3831,6 +3862,62 @@ nothing when exactly one page is on the bar. The rules:
    endpoint limits only what an agent sends. The client's answer travels in one message:
    only the desktop app takes pictures, over its MessagePort, which has no limit; a client
    over WebSocket (256 KiB a message) has no way to take one and says so.
+
+### Computer use
+
+The desktop app offers `computer({ actions, why? })` through the same relay as `look`
+when the person turns on Computer use in Experimental and the app follows `host.computer`.
+A standalone runner never offers it. Every call checks both conditions again because a
+harness can keep its list of tools. Claude Code, Codex, Antigravity, opencode and pi get
+the same MCP text and image blocks. The picture can include anything on the selected screen.
+
+The first valid call asks the person through `terminals.approvals` with `{ type: "computer" }`
+at stage `confirm`, showing the agent's reason if given. It returns immediately and discards
+the actions. A notice gives the answer. Only the client that received the request can
+approve it. A second call or a message saying yes cannot. The runner remembers permission
+in memory for the bound agent, session and instance in that terminal. Ending the session,
+turning the switch off or pressing Stop takes it back.
+
+When the person stops control, ends an active system share or turns off the switch,
+the interrupted call says the person took permission back. Further calls in that session
+return the same fact without reopening the dialog. “Don’t allow” likewise keeps the
+request declined. Only a later prompt the person submits to that agent lets it ask again.
+The runner uses the same root prompt attribution as the shipping gate, even with that
+gate off. A notice, a message from another agent or a fixed Inbox button line never counts.
+The next request still needs approval.
+
+The next approved call opens the desktop for one agent at a time. Another caller hears who holds
+it. The system can take two minutes to ask which screen to share. After 15 seconds the
+tool answers without running any actions, and a notice follows when sharing starts or
+fails. Nothing is replayed. A hold ends at turn end or after 60 seconds without a call,
+counted from the last answer. Neither ends a pending picker. A refusal in the picker,
+lost connection, timeout or crashed helper ends the hold and leaves the session's approval
+in place. Ending an active share in the system's indicator takes permission back too.
+
+Each call takes 1 to 20 actions in order. A position is a pixel in the last picture of
+this hold, measured from its top left. Before a picture comes back, only actions without
+positions can run. `click`, `move` and `scroll` take `x` and `y`, and `drag` also takes
+`toX` and `toY`. `type` writes `text` at the focus, `key` presses a chord in `keys`, and
+`wait` takes up to 3000 `ms`. A `screenshot` alone takes a look. The first failure ends
+the list and the answer says how far it got. While the desktop is still open, one picture
+comes back at the end even on failure, at most 1536 pixels on its longer side. The runner
+allows 18 seconds for actions and four more for the picture, leaving the relay time to
+answer within `openCallMs` (24 seconds).
+
+The pointer glides to its target, pauses before a click and stays still between
+repeated clicks. A drag follows the same path with the button down. X11 and Windows
+report the current pointer position. On Wayland the helper starts at its last known
+position, going straight to the first target when it has none. Scrolling proceeds
+one notch at a time. Typing validates the whole text before the
+first stroke and releases every key before pausing. Windows sends both UTF-16
+units of a surrogate pair together.
+
+The runner reserves time for later waits, leaving room for input delivery even
+when those waits won't all fit. The app tells the helper how much time remains
+until the action deadline. The helper schedules pauses within one eighth of
+the time left after setting aside two seconds. Time spent delivering events
+counts toward that schedule, so long actions speed up and late ones skip the
+pauses. Stop interrupts a glide or typing and releases held input.
 
 ### When murmur titles a terminal
 

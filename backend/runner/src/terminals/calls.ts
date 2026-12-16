@@ -2,11 +2,13 @@ import { resolve as resolvePath } from "node:path"
 
 import type { Choice, Effort, Install, Model } from "@novadeck/harness-core/harness"
 import { keptWhole } from "@novadeck/harness-core/kept-flags"
+import { argsRefusal } from "@novadeck/harness-core/launch-args"
 import { commandLine, startLine } from "@novadeck/harness-core/prompts"
 import { isAgentName, type AgentName } from "@novadeck/protocol"
 import type { Trees } from "@novadeck/terminal/pty"
 import { freshNonce } from "@novadeck/tui-input"
 
+import { Computer } from "../computer/computer.js"
 import { agents, harnesses } from "../harnesses/registry.js"
 import type { Feedback } from "../messaging/feedback.js"
 import type { Inbox } from "../messaging/inbox.js"
@@ -166,6 +168,7 @@ export class Calls {
   private readonly selfClosing = new Set<string>()
 
   /** Leads formed and ended after the fact. */
+  readonly computer: Computer
   readonly leads: Leads
   /** Joining, leaving and handing on a team, by its members and leads. */
   private readonly teams: Teams
@@ -177,6 +180,7 @@ export class Calls {
     private readonly openMs: number,
     readonly host: CallsHost,
   ) {
+    this.computer = new Computer(host)
     this.leads = new Leads(host)
     this.teams = new Teams(host, this.leads)
     this.worktrees = new WorktreeCalls(host)
@@ -204,6 +208,7 @@ export class Calls {
    * nothing left to confirm. One let go rests, and what names it may still be done.
    */
   forgetOpener(terminalId: string, { closed = true } = {}): void {
+    this.computer.forget(terminalId)
     this.openers.delete(terminalId)
     if (closed) this.host.approvals().withdraw(terminalId)
     else this.host.approvals().withdrawAsker(terminalId)
@@ -277,6 +282,11 @@ export class Calls {
       if (barred) return refused(barred)
       const unfit = pinned ? undefined : await this.unfitChoice(request.agent, choice)
       if (unfit) return refused(unfit)
+      if (request.args !== undefined) {
+        const { launch, nonSession } = harnesses[request.agent]
+        const wrong = argsRefusal(request.args, launch.owned, nonSession)
+        if (wrong) return refused(wrong)
+      }
     }
     // Starting an agent is open_agent's: it alone says who leads the agent, and with what task.
     const session = request.command === undefined ? null : sessionLaunch(request.command)
@@ -293,6 +303,15 @@ export class Calls {
       request.agent !== undefined && request.resume === undefined
         ? policy.program?.(request.agent, resolvePath(record.summary.cwd, request.cwd ?? "."))
         : undefined
+    // An agent its policy starts as it sets it up (the tour's) takes no flags of the caller's.
+    if (
+      request.agent !== undefined &&
+      request.args !== undefined &&
+      (word !== undefined ||
+        (policy.flags?.(request.agent, resolvePath(record.summary.cwd, request.cwd ?? "."))
+          .length ?? 0) > 0)
+    )
+      return refused("Agents here start as Novadeck sets them up, so args aren't taken here.")
     const ownSession =
       request.agent !== undefined &&
       request.resume !== undefined &&
@@ -323,6 +342,7 @@ export class Calls {
               choice,
               launchFor(this.host.rows(), request.agent, request.resume),
               transcriptFor(this.host.rows(), request.agent, request.resume),
+              request.args,
             )
         : undefined
     if (request.agent !== undefined && resuming && !resuming.ok)
@@ -398,6 +418,7 @@ export class Calls {
                 request.message !== undefined,
                 policy.flags?.(request.agent, cwd),
                 word,
+                request.args,
               )
     } catch (error) {
       if (!(error instanceof RangeError)) throw error
@@ -649,6 +670,8 @@ export class Calls {
     flags: readonly string[] = [],
     // The word it starts by in place of its harness's own (`OpenPolicy.program`).
     word?: string,
+    // The caller's own flags (`open_agent`'s `args`), after the policy's.
+    args: readonly string[] = [],
   ): Promise<{ readonly command: string; readonly prompted: boolean; readonly nonce?: string }> {
     const { launch } = harnesses[agent]
     const install = withTask ? await this.host.install(agent).catch(() => undefined) : undefined
@@ -657,8 +680,15 @@ export class Calls {
       ? await launch.initialPrompt(startLine(nonce), { install, cwd }).catch(() => undefined)
       : undefined
     const [program = "", ...rest] = prompted ?? launch.start
+    // A prompt after the caller's flags follows `--`, so a flag that takes a list
+    // (`--add-dir a b`) ends before it rather than taking the prompt for one of its own.
+    const ended = args.length > 0 && rest[0] !== undefined && !rest[0].startsWith("-")
     // Right after the program, so before any flag of a prompt's that takes the line.
-    const command = commandLine([word ?? program, ...launch.choose(choice), ...flags, ...rest])
+    const words = [word ?? program, ...launch.choose(choice), ...flags, ...args]
+    // The `--` in quotes, as PowerShell takes a bare one as its own and may drop it.
+    const command = ended
+      ? `${commandLine(words)} "--" ${commandLine(rest)}`
+      : commandLine([...words, ...rest])
     return { command, prompted: prompted !== undefined, ...(withTask && { nonce }) }
   }
 
@@ -892,6 +922,8 @@ export class Calls {
         return this.host.companion().show(call)
       case "showing":
         return Promise.resolve(this.host.companion().showing(call))
+      case "computer":
+        return this.computer.call(call)
       case "look":
         return this.host.companion().look(call)
       case "closeShown":
@@ -914,7 +946,13 @@ export class Calls {
         // Also whether the Experimental shipping gate is on, which lists `request_permit`.
         const listed = this.worktrees.listed(call)
         return Promise.resolve(
-          listed.ok ? { ...listed, gate: this.host.shipping()?.enabled() === true } : listed,
+          listed.ok
+            ? {
+                ...listed,
+                gate: this.host.shipping()?.enabled() === true,
+                ...(this.computer.offered && { computer: true }),
+              }
+            : listed,
         )
       }
       case "permit": {

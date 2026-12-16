@@ -13,7 +13,13 @@ import {
 } from "@novadeck/core/shells"
 import type { NoticeSound } from "@novadeck/core/sounds"
 import { viewModes } from "@novadeck/core/state"
-import { appScales, screenReaderPreferences, type PreferencesValue } from "@novadeck/core/types"
+import {
+  appScales,
+  defaultTerminalColumns,
+  screenReaderPreferences,
+  terminalColumnChoices,
+  type PreferencesValue,
+} from "@novadeck/core/types"
 import { Checkbox } from "@novadeck/toolkit/Checkbox"
 import { Dialog } from "@novadeck/toolkit/Dialog"
 import { SegmentGroup } from "@novadeck/toolkit/SegmentGroup"
@@ -38,6 +44,7 @@ import {
   MessagesSquare,
   Mic,
   Monitor,
+  MonitorCog,
   Moon,
   Palette,
   PanelLeft,
@@ -50,6 +57,7 @@ import {
   Sun,
   SunMoon,
   Tag,
+  TextWrap,
   Timer,
   Type,
   Volume2,
@@ -127,6 +135,11 @@ const agentPresentations = [
 ] as const
 
 const scaleItems = appScales.map((scale) => ({ label: `${scale}%`, value: String(scale) }))
+// The terminals' widths, narrowest first, then as wide as the pane.
+const columnItems = terminalColumnChoices.map((columns) => ({
+  label: columns === "fill" ? "Fill the pane" : `${columns} columns`,
+  value: String(columns),
+}))
 
 // Screen reader support's choices where the app can tell when one runs; elsewhere a switch.
 // Plain words: the card's description says what they do.
@@ -199,7 +212,7 @@ const Page = ({
 }
 
 // What the Experimental page says of itself, under its title.
-const experimentalIntro = "Features still being built, each with the page where you'll find it."
+const experimentalIntro = "Features still being built."
 
 // How far below the top of the scroll a page starts to count as the one being read, in pixels.
 const readingLine = 48
@@ -333,7 +346,7 @@ const ExperimentalRows = ({
               >
                 {description}
               </span>
-              {onGoTo && shows(page) && (
+              {onGoTo && page !== "experimental" && shows(page) && (
                 <button
                   type="button"
                   className="button link addon-action w-fit text-control"
@@ -649,6 +662,7 @@ export const Preferences = ({
   hibernation,
   agentMode,
   shippingGate,
+  computerUse,
   murmurSwitch,
   tourHelp,
   tour = false,
@@ -714,6 +728,10 @@ export const Preferences = ({
   // Whether the shipping gate is on, an Experimental feature the backend keeps; absent where it
   // has none.
   shippingGate?: {
+    readonly enabled: boolean
+    readonly onChange: (enabled: boolean) => void
+  }
+  computerUse?: {
     readonly enabled: boolean
     readonly onChange: (enabled: boolean) => void
   }
@@ -1083,6 +1101,19 @@ export const Preferences = ({
       checked: shippingGate?.enabled ?? false,
       onToggle: (enabled: boolean) => shippingGate?.onChange(enabled),
       disabled: !shippingGate,
+    },
+    {
+      id: "computer-use",
+      icon: MonitorCog,
+      page: "experimental",
+      onPage: false,
+      label: "Computer use",
+      description:
+        "Agents can ask to see your screen and use your mouse and keyboard. Each agent needs your OK for its session. Screenshots go to its model provider.",
+      checked: computerUse?.enabled ?? false,
+      onToggle: (enabled) => computerUse?.onChange(enabled),
+      disabled: !computerUse,
+      hidden: !computerUse,
     },
     {
       id: "tour-help",
@@ -1693,6 +1724,25 @@ export const Preferences = ({
                     }
                     open={open && onPage("terminal") && openSelect === "terminal-font"}
                     onOpenChange={(expanded) => setOpenSelect(expanded ? "terminal-font" : null)}
+                    portalContainer={dialog}
+                  />
+                  <Select
+                    className={`preference-row ${settingRowClasses} [&_[data-part=trigger]]:w-36`}
+                    label="Line width"
+                    icon={<SettingTile icon={TextWrap} />}
+                    labelClassName="settings-label"
+                    description="Terminal lines stop at this width, however wide the pane. Wider fits more of a table or diff, narrower is easier to read."
+                    descriptionClassName={descriptionClasses}
+                    items={columnItems}
+                    value={String(value.terminalWidth ?? defaultTerminalColumns)}
+                    onValueChange={(next) => {
+                      const terminalWidth = terminalColumnChoices.find(
+                        (columns) => String(columns) === next,
+                      )
+                      if (terminalWidth) onChange({ ...value, terminalWidth })
+                    }}
+                    open={open && onPage("terminal") && openSelect === "terminal-columns"}
+                    onOpenChange={(expanded) => setOpenSelect(expanded ? "terminal-columns" : null)}
                     portalContainer={dialog}
                   />
                   <div className={`preference-row ${settingRowClasses}`}>

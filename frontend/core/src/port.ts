@@ -142,9 +142,14 @@ export type ViewState = {
   // a take was refused because the controller is typing. Absent or null: this client controls.
   readonly control?: "observing" | "busy" | null
 }
-// The terminal font from Preferences: the size in CSS pixels, and the family the person chose,
-// which goes in front of the theme's own chain; none is the theme's font.
-export type TerminalFont = { readonly size: number; readonly family?: string }
+// The terminal font from Preferences: the size in CSS pixels, the family the person chose,
+// which goes in front of the theme's own chain (none is the theme's font), and the most columns
+// a terminal draws ("fill" for as many as its frame holds; none is the terminals' own measure).
+export type TerminalFont = {
+  readonly size: number
+  readonly family?: string
+  readonly columns?: number | "fill"
+}
 
 // The page's theme, as a backend reads it for what it paints outside CSS, such as a
 // terminal's colours: the tokens' values where `element` draws, and each time a theme is
@@ -218,6 +223,12 @@ export type TerminalRequest = {
   readonly answer: (result: { readonly terminalId: string } | { readonly reason: string }) => void
 }
 
+export type ComputerState = {
+  readonly stopKey?: string | undefined
+  readonly available: boolean
+  readonly holder: { readonly terminalId: string; readonly handle: string } | null
+}
+
 // What an agent asks the person to allow: closing a terminal that runs an agent it doesn't
 // lead or a program other than its shell, which ends it; leading a terminal that runs an
 // agent, with a brief, so it then directs that agent and may close it; or running a command
@@ -225,8 +236,11 @@ export type TerminalRequest = {
 // `terminalId` is the asking terminal's own; or taking the git worktree at `path`, on
 // `branch`, from the terminal that owns it (`terminalId`); or joining the team of the terminal
 // `terminalId`, with an introduction if it has one; leaving the team of the lead `terminalId`;
-// or handing its own team to the terminal `terminalId`, which it leads.
+// or handing its own team to the terminal `terminalId`, which it leads. Computer use, like a
+// run, names only the asking terminal.
 export type ApprovalAction =
+  // For a linked runner, the word this app knows it by when it asks.
+  | { readonly type: "computer"; readonly machine?: string }
   | { readonly type: "close" }
   | { readonly type: "run"; readonly command: string; readonly cwd: string }
   | { readonly type: "lead"; readonly brief: string }
@@ -422,6 +436,15 @@ export type BackendFields = {
     // The idle minutes before an agent is stopped.
     readonly after: Store<number>
     readonly set: (minutes: number) => void
+  }
+  // This computer's Experimental switch and the agent using it. Stop also revokes its permission.
+  readonly computerUse?: {
+    readonly enabled: Store<boolean>
+    readonly set: (enabled: boolean) => void
+  }
+  readonly computer?: {
+    readonly state: Store<ComputerState>
+    readonly stop: () => Promise<void>
   }
   // Optional. Whether the shipping gate is on, an Experimental switch the runner keeps: while
   // on, Claude Code's and Codex's commands that ship work need a permit. Absent where the

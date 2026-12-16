@@ -1,6 +1,12 @@
 import type { AwakeFor } from "@novadeck/core/desktop/keep-awake"
 import { viewModes } from "@novadeck/core/state"
-import { appScales, screenReaderPreferences, type PreferencesValue } from "@novadeck/core/types"
+import {
+  appScales,
+  screenReaderPreferences,
+  terminalColumnChoices,
+  type PreferencesValue,
+  type TerminalColumns,
+} from "@novadeck/core/types"
 
 import { soundChoiceOf } from "../sounds"
 import { appearancePreferenceOf, defaultPreference } from "../theme/apply"
@@ -41,9 +47,23 @@ export const personPreferences = {
 
 // What a page saved before Keep awake left Experimental: its row (`keepAwakeOffered`) and its
 // switch (`keepAwake`, on by default, so saved on everywhere).
+// And what the first build of Line width saved (`terminalColumns`), its default of 120 columns
+// with any other change, so 120 there is no pick.
 type SavedPreferences = Partial<PreferencesValue> & {
   readonly keepAwakeOffered?: unknown
   readonly keepAwake?: unknown
+  readonly terminalColumns?: unknown
+}
+
+// A saved line width, if it is one of Preferences' choices.
+const widthChoice = (value: unknown): TerminalColumns | undefined =>
+  terminalColumnChoices.find((each) => each === value)
+
+// The line width the person picked: as saved, else what the first build saved unless that was
+// its default. None otherwise, so terminals take today's default.
+export const terminalWidthOf = (saved: SavedPreferences): TerminalColumns | undefined => {
+  const earlier = widthChoice(saved.terminalColumns)
+  return widthChoice(saved.terminalWidth) ?? (earlier === 120 ? undefined : earlier)
 }
 
 // Keep awake is off unless turned on: as saved, else on only where the person turned on its
@@ -95,10 +115,12 @@ export const preferencesFrom = (
     ? viewModes.filter((mode) => saved.enabledViews!.includes(mode))
     : defaults.enabledViews
   const stayAwake = stayAwakeOf(saved)
+  const terminalWidth = terminalWidthOf(saved)
   return {
     enabledViews: enabledViews.length ? enabledViews : defaults.enabledViews,
     fontSize: fontSizeOf(saved?.fontSize),
     fontFamily: fontFamilyOf(saved?.fontFamily),
+    ...(terminalWidth !== undefined && { terminalWidth }),
     appearance: appearancePreferenceOf(saved?.appearance, themes),
     notifyNeeds: typeof saved?.notifyNeeds === "boolean" ? saved.notifyNeeds : defaults.notifyNeeds,
     notifyFinished:

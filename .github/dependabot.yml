@@ -80,9 +80,11 @@ updates:
       prefix: "build"
       include: "scope"
 
-  # The relay's crates, built into every package Novadeck ships.
+  # The crates linked into the relay and the desktop control helper.
   - package-ecosystem: "cargo"
-    directory: "/backend/relay"
+    directories:
+      - "/backend/relay"
+      - "/backend/computer-use"
     schedule:
       interval: "monthly"
       time: "09:00"
@@ -106,7 +108,8 @@ updates:
   # The phone app's Android project (apps/mobile/android). Its commits take the `mobile` scope,
   # under which nothing publishes a release of the desktop app or reaches its notes. The
   # Dependabot workflow leaves both groups for a person: the Mobile check that builds them
-  # isn't a required one, so auto-merge wouldn't wait for it.
+  # isn't a required one, so auto-merge wouldn't wait for it. An update may also need its checksums
+  # added by hand (apps/mobile/README.md), which that check fails without.
   - package-ecosystem: "gradle"
     directory: "/apps/mobile/android"
     schedule:

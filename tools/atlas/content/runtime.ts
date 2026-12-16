@@ -9,6 +9,15 @@ export const runtime: {
 } = {
   nodes: [
     {
+      id: "computer-use",
+      title: "Computer use",
+      kind: "process",
+      summary:
+        "The desktop helper captures the selected screen and sends input only during an approved hold.",
+      anchor: { file: "backend/computer-use/src/main.rs", text: "fn main()" },
+      position: { x: 40, y: 465 },
+    },
+    {
       id: "electron-main",
       title: "Electron main",
       kind: "process",
@@ -115,6 +124,15 @@ export const runtime: {
     },
   ],
   edges: [
+    {
+      id: "main-computer",
+      from: "electron-main",
+      to: "computer-use",
+      channel: "JSON lines over stdio",
+      summary:
+        "Electron opens and closes each share through the helper, and passes it each action.",
+      anchor: { file: "apps/desktop/src/main/computer/helper.ts", text: "class Helper" },
+    },
     {
       id: "main-runner",
       from: "electron-main",
